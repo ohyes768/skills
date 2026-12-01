@@ -32,8 +32,8 @@ def is_citic(code: str) -> bool:
 
 
 def is_cmb(code: str) -> bool:
-    # XY+6位=代销码；5位数字+字母=招银销售代码（如 13265D）
-    return bool(re.fullmatch(r"(XY|GD)[0-9]{6}|[0-9]{4,6}[A-Z]?", code.upper()))
+    # XY/GD/YC+6位=招行代销码；5位数字+字母=招银销售代码（如 13265D）
+    return bool(re.fullmatch(r"(XY|GD|YC)[0-9]{6}|[0-9]{4,6}[A-Z]?", code.upper()))
 
 
 def fetch_cmb(code: str):

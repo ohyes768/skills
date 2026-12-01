@@ -85,6 +85,12 @@ photo/natgeo-daily/data/
 # xianyu-monitor 运行状态（水位线/报告，不入库）
 personal-tools/xianyu-monitor/state/
 
+# 本机运行日志/报告（不入库）
+logs/
+
+# 净值抓取运行缓存（不入库；历史误纳入版本控制的文件已 git rm --cached，本地保留）
+portfolio-tracker/scripts/nav_history/
+
 # bank-wealth-screening 运行产物/数据缓存（不入库）
 bank-wealth-screening/scripts/data/nav_history/
 bank-wealth-screening/scripts/data/hzb_catalog.json

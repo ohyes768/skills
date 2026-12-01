@@ -58,7 +58,7 @@ def metric_of(r):
 
 
 def main():
-    rows = json.load(open("/tmp/cmb_full_refs5.json", encoding="utf8"))
+    rows = json.load(open("/tmp/cmb_refs_new.json", encoding="utf8"))
     for r in rows:
         (r["m_kind"], r["m_t6"], r["m_ann"], r["m_mdd"], r["m_sr"], r["m_span"],
          r["m_ref"]) = metric_of(r)

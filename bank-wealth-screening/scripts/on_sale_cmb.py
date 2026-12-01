@@ -6,10 +6,12 @@
   python on_sale_cmb.py --risk R2       # 按风险过滤: R2 或 R2,R3
   python on_sale_cmb.py --manager 招银  # 按名称关键字过滤
 
-数据源: m.cmbchina.com /api/financing/product-list（目录约770支，2026-11起仅招银自营，代销已不在返回中）
+数据源: m.cmbchina.com /api/financing/product-list（2026-11-26 实测全量 7687 条：
+      招银自营数字码 + 代销机构前缀码（XY/GD/ZX/JY/PA/PY/HX/MS/ZY/JX/NB/BJ/NY/YC 等），
+      代销并未从接口移除；「770支/代销已不在返回中」为旧口径，已废弃）。
+默认输出自营+代销都看；--self-only 只看招银自营，--daixiao 只看代销。
 自营判定: 招银自营产品 prdCode 为 4-6 位数字（可带份额字母，如 120053A、8914）；
-      代销产品代码带机构前缀（XY/GD/MS/JX/GY/JY 等），已默认排除。
-      代销渠道研究代码原在 ~/study/wealth-distribution-channel/（已清理），逻辑已并入本脚本。
+      代销产品代码带机构前缀（XY/GD/MS/JX/GY/JY 等）。
 判定: 长期开放型（日开/天天/最短持有期/定开且未到期）视为可申购；
       封闭式新发按募集窗口 beginDate~endDate 是否覆盖今天。
 """
@@ -69,6 +71,10 @@ def main():
                     help="起购金额上限，如 --max-amt 200000 排除 20 万起投产品")
     ap.add_argument("--min-days", type=int, default=None,
                     help="期限最短天数下限（按期限字段解析，含「365天以上」这类开放区间）")
+    ap.add_argument("--daixiao", action="store_true",
+                    help="只看代销第三方（机构前缀代码）")
+    ap.add_argument("--self-only", dest="self_only", action="store_true",
+                    help="只看招银自营（数字码）；默认自营+代销都看")
     a = ap.parse_args()
     risks = {x.strip().upper() for x in a.risk.split(",")} if a.risk else None
     today = datetime.date.today()
@@ -86,8 +92,11 @@ def main():
         risk = m.group(0) if m else RISK.get(raw_risk.split("(")[0].strip(), raw_risk.split("(")[0].strip() or "?")
         if risks and risk not in risks:
             continue
-        if not re.fullmatch(r"[0-9]{4,6}[A-Z]?", p["prdCode"]):
-            continue  # 只看招银自营，代销（XY/GD/MS/JX/GY/JY 等前缀）排除
+        is_self = bool(re.fullmatch(r"[0-9]{4,6}[A-Z]?", p["prdCode"]))
+        if a.daixiao and is_self:
+            continue  # --daixiao 只看代销
+        if a.self_only and not is_self:
+            continue  # --self-only 只看自营；默认两者都看
         if a.manager and a.manager not in name:
             continue
         if a.retail and RETAIL_EXCL.search(name + (p.get("prdBrief") or "")):
@@ -112,11 +121,13 @@ def main():
     # 非窗口（常开）产品只保留近2年新发的
     picked = [(p, r, t, w) for p, r, t, w in picked
               if w or (pdate(p.get("beginDate")) or today).year >= today.year - 2]
-    print(f"=== 招银自营可申购（今天 {today}）共 {len(picked)} 支 ===\n")
+    print(f"=== 招行可申购（今天 {today}）共 {len(picked)} 支"
+          f"（{'代销' if a.daixiao else '自营' if a.self_only else '自营+代销'}）===\n")
     for p, risk, term, w in sorted(picked, key=lambda x: (x[1], x[0].get("prdCode"))):
         tag = "募集期" if w else "常开"
+        chan = "自营" if re.fullmatch(r"[0-9]{4,6}[A-Z]?", p["prdCode"]) else "代销"
         beg = (p.get("beginDate") or "")[:10] or "?"
-        print(f"[{risk}] {tag} {p['prdCode']:<9} 发售{beg} {term:<10} {p.get('prdBrief') or p.get('prdName')}")
+        print(f"[{risk}][{chan}] {tag} {p['prdCode']:<9} 发售{beg} {term:<10} {p.get('prdBrief') or p.get('prdName')}")
 
 
 if __name__ == "__main__":

@@ -82,6 +82,47 @@ python3 portfolio.py --expiring 7     # 未来7天内
 
 ---
 
+## Ghostfolio 同步
+
+把持仓写入本机自托管的 Ghostfolio（Docker，127.0.0.1:3333）：每个产品建
+`MANUAL` 自定义资产 + BUY activity，净值批量 upsert，之后 Ghostfolio 自动算收益曲线。
+
+```bash
+cd scripts/
+
+# 凭据已存 data/.env（git 忽略，chmod 600），自动加载，无需 export。
+# GHOSTFOLIO_TOKEN 支持三种形态，脚本自动识别：
+#   1. API Key（UI 生成，32字符带-分组）→ 直接 Api-Key 头
+#   2. JWT                              → 直接 Bearer
+#   3. 访问令牌（128位hex，UI "访问令牌"）→ 先 POST /auth/anonymous 换 JWT
+python3 sync_ghostfolio.py --dry-run   # 预览 payload，不写入
+python3 sync_ghostfolio.py             # 全量：资产 + BUY + 净值
+python3 sync_ghostfolio.py --navs-only # 只补净值（BUY 已导入时用）
+python3 sync_ghostfolio.py --sell      # 导入已赎回产品的 SELL activity
+python3 sync_ghostfolio.py --sell XY040307  # 只导某一只（赎回日净值自动定价）
+python3 sync_ghostfolio.py --status    # 查看两侧同步状态
+```
+
+增量机制：`data/ghostfolio_state.json` 记录已导入 BUY 的产品代码（`imported`）、
+SELL 的赎回事件（`sold`，格式 `code|redeem_date`）和每只净值同步到的日期
+（`nav_until`），重复执行安全。赎回的产品须先导入过 BUY 才能配对 SELL；
+无净值缓存的赎回记录会被跳过；BUY 未导入的产品跳过净值（404 防护）。
+`--navs-only` 只补已导入产品的净值，不导入新 BUY（BUY 导入跑全量同步）。
+币种固定 CNY；资产类别 FIXED_INCOME。Ghostfolio 外网入口
+（https://web.duomi77.cn:9443/ghostfolio/）有 nginx Basic Auth，同步脚本走本地端口不受影响。
+定时任务（hermes-portfolio-tracker，周一/周四 23:00）在容器里跑同步时用
+`GHOSTFOLIO_URL=http://ghostfolio:3333` 覆盖（任务容器与 Ghostfolio 容器同在
+nginx_nginx-bridge 网络），宿主侧保持默认 127.0.0.1:3333。
+
+实测约束（2026-11-30，Ghostfolio latest）：
+- MANUAL 资产 symbol 必须以 `GF_` 开头；导入后后端会把它替换为内部 UUID，
+  脚本通过 portfolio holdings 的 assetProfile 反查"理财 <代码>"→真实 symbol 来 upsert 净值。
+- /asset-profiles 端点需要 admin 权限，普通用户用 holdings 反查替代。
+- 赎回某只产品后：`portfolio.py --redeem` 移入 redeemed.json，再跑
+  `sync_ghostfolio.py --sell` 即可在 Ghostfolio 侧补 SELL activity（自动按赎回日净值定价）。
+
+---
+
 ## 与 bank-wealth-screening skill 的关系
 
 | | bank-wealth-screening | portfolio-tracker |

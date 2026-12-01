@@ -221,8 +221,8 @@ class CmbResolver(Resolver):
 
     def match(self, code):
         # XY+6位=招行代销码；4-6位数字(可带字母)=招银销售代码；
-        # GD+6位=光大理财（同走招行 cfweb 代销目录）
-        return bool(re.fullmatch(r"(XY|GD)[0-9]{6}|[0-9]{4,6}[A-Z]?", code.upper()))
+        # GD+6位=光大理财、YC+6位=中邮理财（同走招行 cfweb 代销目录）
+        return bool(re.fullmatch(r"(XY|GD|YC)[0-9]{6}|[0-9]{4,6}[A-Z]?", code.upper()))
 
     def resolve(self, code, with_nav=False):
         code = code.upper()

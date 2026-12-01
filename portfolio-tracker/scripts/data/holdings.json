@@ -24,11 +24,6 @@
     "principal": 50000,
     "buy_date": "2026-03-11"
   },
-  "120036A": {
-    "shares": 49034.03,
-    "principal": 50000,
-    "buy_date": "2026-01-08"
-  },
   "507077": {
     "shares": 48852.98,
     "principal": 50000,
@@ -44,9 +39,14 @@
     "principal": 50000,
     "buy_date": "2026-03-09"
   },
-  "XY040307": {
-    "shares": 48606.93,
-    "principal": 50000,
-    "buy_date": "2026-03-08"
+  "YC040226": {
+    "shares": 49062.9,
+    "principal": 50000.0,
+    "buy_date": "2026-11-26"
+  },
+  "YC040219": {
+    "shares": 49043.65,
+    "principal": 50000.0,
+    "buy_date": "2026-11-26"
   }
 }

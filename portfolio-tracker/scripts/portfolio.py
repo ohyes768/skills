@@ -22,12 +22,13 @@ import sys
 
 import numpy as np
 
-from code_convert import convert
+from code_convert import ProductInfo, convert
 
 RF = 0.015
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAV_DIR = os.path.join(HERE, "data")
 HOLDINGS = os.path.join(HERE, "data", "holdings.json")
+META = os.path.join(HERE, "data", "product_meta.json")
 
 
 def load(code):
@@ -100,9 +101,73 @@ def _cn2int(s):
 _UNIT_DAYS = {"天": 1, "月": 30, "年": 365}
 
 
-def open_rule(name, info):
-    """-> (规则文案, 最低持有天数|None)：接口 open_rule 优先，产品名兜底。"""
-    rule = info.extra.get("open_rule") if info else ""
+def _load_meta():
+    try:
+        return json.load(open(META, encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _save_meta(meta):
+    json.dump(meta, open(META, "w", encoding="utf-8"),
+              ensure_ascii=False, indent=2)
+
+
+def _norm_risk(risk):
+    """风险文案 → 统一 R1-R5（中低=PR2/R2，其余按关键词映射）。"""
+    risk = risk or ""
+    m = re.search(r"PR?\s*([1-5])", risk)
+    if m:
+        return f"R{m.group(1)}"
+    cn = [("中低", 2), ("中高", 4), ("低", 1), ("中", 3), ("高", 5)]
+    for k, v in cn:  # 长词优先，避免「中低」被「低」抢先命中
+        if k in risk:
+            return f"R{v}"
+    return ""
+
+
+def fetch_info(code):
+    """查询产品名称/风险/开放规则，带本地缓存。
+
+    成功后写 data/product_meta.json；接口失败时用缓存兜底，
+    避免报告里出现「代码当名称 · 风险?」的降级展示。
+    """
+    meta = _load_meta()
+    cached = meta.get(code) or {}
+    info = None
+    err = None
+    for _ in range(2):  # 接口偶发抖动，重试一次
+        try:
+            info = convert(code)
+            break
+        except Exception as e:
+            err = e
+    if info is None and cached:
+        info = ProductInfo(prod_code=code, name=cached.get("name", ""),
+                           extra={"risk": cached.get("risk", ""),
+                                  "open_rule": cached.get("open_rule", "")})
+    if info is not None:
+        name = info.name or code
+        risk = _norm_risk((info.extra.get("risk") or "") if info else "")
+        rule = info.extra.get("open_rule") or ""
+        if name != (cached.get("name") or code) or risk != cached.get("risk", "") \
+                or rule != cached.get("open_rule", ""):
+            cached.update({"name": name, "risk": risk, "open_rule": rule})
+            meta[code] = cached
+            _save_meta(meta)
+    else:
+        name = cached.get("name") or code
+        risk = cached.get("risk") or ""
+        rule = cached.get("open_rule") or ""
+        if err:
+            print(f"警告: {code} 详情接口查询失败({err})，使用本地缓存",
+                  file=sys.stderr)
+    return name, risk, rule
+
+
+def open_rule(name, info=None, rule_text=""):
+    """-> (规则文案, 最低持有天数|None)：缓存/接口规则优先，产品名兜底。"""
+    rule = rule_text or (info.extra.get("open_rule") if info else "")
     m_days = None
     if rule:
         m = re.search(r"([0-9一二三四五六七八九十百千]+)(天|个月|月|年)", rule)
@@ -140,19 +205,9 @@ def build_report(no_refresh=False):
             rows.append({"sort": -9e9, "code": code, "err": "无净值数据"})
             continue
         try:
-            info = None
-            for _ in range(2):  # 接口偶发抖动，重试一次
-                try:
-                    info = convert(code)
-                    break
-                except Exception:
-                    pass
-            name = info.name or code if info else code
-            risk = (info.extra.get("risk") or "") if info else ""
-            m = re.search(r"(PR?\d)", risk)
-            risk = m.group(1) if m else risk[:6]
+            name, risk, rule = fetch_info(code)
         except Exception:
-            name, risk = code, ""
+            name, risk, rule = code, "", ""
         name = name if len(name) <= 24 else name[:23] + "…"
         date, nav = pts[-1]
         mv = nav * h["shares"]
@@ -166,7 +221,7 @@ def build_report(no_refresh=False):
         y = since(pts, 365)
         sp1y = stats(y)[1] if y else None
         m3 = trailing(pts, 3)
-        rule, rule_days = open_rule((info.name if info else None) or name, info)
+        rule, rule_days = open_rule(name, None, rule)
         if rule_days is not None:
             redeem_date = datetime.date.fromisoformat(h["buy_date"]) + \
                 datetime.timedelta(days=rule_days)
@@ -183,12 +238,13 @@ def build_report(no_refresh=False):
                 while nxt <= today:
                     nxt += datetime.timedelta(days=cadence)
                 rule += f"（下次开放约{nxt.isoformat()}，约{cadence}天一次）"
-        m = re.search(r"(PR?\d)", risk)
-        risk = m.group(1) if m else risk[:6]
         # 短名：去掉「理财/计划/持有期/固定收益类」等套话
         short = re.sub(r"(理财|计划|持有期|固定收益类|增强型|混合类)", "", name)
         short = re.sub(r"[0-9]+号", "", short)
         short = short[:14]
+        # 截断不能落在括号/书名号内，否则短名残缺（如「…日开（」）
+        short = re.sub(r"[（(【\[《][^）)】\]》]*$", "", short)
+        short = short.rstrip("（(【[《-·｜|、，, ")
         # 开放状态行：⏳/✅ 前缀 + 日期
         if "还差" in rule:
             mm = re.search(r"（(.+?)可赎，还差(\d+)天）", rule)
