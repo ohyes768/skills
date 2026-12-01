@@ -27,14 +27,19 @@ skill 默认禁止自行触发 ASR。以下路径在用户点头后使用。
 
 ### 音频获取（两条路径通用）
 
+每个 BV 用独立子目录，避免多个视频的段文件互相覆盖，也便于转写成功后精确清理：
+
 ```bash
+BVID=BVxxxxxxxxxx
+AUDIO_DIR="/tmp/bili_audio/$BVID"
 uvx --from 'git+https://github.com/ZeroMarker/bilibili-cli.git@6962d5b' --with av \
-    bili audio <BV> -o /tmp/bili_audio/
+    bili audio "$BVID" -o "$AUDIO_DIR/"
 ```
 
 - **必须 `--with av`**：切分需要 PyAV，缺了报 `音频切分失败: 音频切分需要 PyAV 库`
 - 产出 `seg_NNN.wav`，16kHz mono PCM，每段 25 秒
 - 87 分钟视频 → 210 段，约 161MB
+- `$AUDIO_DIR` 是临时目录，只用于本次转写；不要复用其他 BV 的目录
 
 ### 方案 A：FunASR 容器（首选）
 
@@ -44,8 +49,8 @@ uvx --from 'git+https://github.com/ZeroMarker/bilibili-cli.git@6962d5b' --with a
 # 健康检查；不通时 cd /home/ohyes768/funasr-asr && docker compose up -d
 curl -s -m5 http://127.0.0.1:10301/health
 
-# 逐段转写
-curl -s -X POST http://127.0.0.1:10301/asr -F "file=@/tmp/bili_audio/seg_000.wav"
+# 逐段转写（$AUDIO_DIR 见音频获取步骤）
+curl -s -X POST http://127.0.0.1:10301/asr -F "file=@$AUDIO_DIR/seg_000.wav"
 # 返回: {"results":[{"text":"..."}], "text":"..."}
 ```
 
@@ -77,6 +82,18 @@ curl -s -X POST http://127.0.0.1:10301/asr -F "file=@/tmp/bili_audio/seg_000.wav
 ```
 
 `items` 的 `from`/`to` 必须是**全片累计时间戳**，不是分段内相对值（分段时加偏移量）。
+
+### 清理临时音频（必须）
+
+只在**全文拼好、`.cli.json` 已落盘、且 RSS 已确认发布（或本次只生成本地稿）**之后，删除本次的音频目录。**不要中途删**，失败重试还要用这些分段。
+
+```bash
+rm -rf "$AUDIO_DIR"
+```
+
+- 清理的是 `$AUDIO_DIR`（即 `/tmp/bili_audio/$BVID`），只含本次 BV 的 `seg_NNN.wav`，不是整个 `/tmp/bili_audio/`。
+- RSS 推送失败但稿件已生成：音频可以删，`.cli.json` 留着供 `--input-json` 重试推送，无需重下音频。
+- 成片稿里的文字稿已落盘，音频不再需要；删完再向用户报告完成。
 
 ## 三、诚实披露
 
