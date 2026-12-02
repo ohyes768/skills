@@ -12,12 +12,12 @@ description: 读取宏观聚合快照 API，分析未来四周国内利率债整
 ## 流程
 
 1. 阅读 [债市分析框架](references/analysis-framework.md) 与 [API 契约](references/api-contract.md)。
-2. 从 skill 目录执行 `python scripts/fetch_snapshot.py`。可用 `--date YYYY-MM-DD`、`--output-dir PATH`，或 `--input PATH` 离线重放以前的 raw_snapshots.json。新输出目录不得已存在。
+2. 从 skill 目录执行 `python scripts/fetch_snapshot.py`。可用 `--date YYYY-MM-DD`、`--output-dir PATH`，或 `--input PATH` 离线重放以前的 raw_snapshots.json。新输出目录不得已存在。**每期开始前先核对 RSS 实际存量**（`GET /rss/api/rss-relay/posts?limit=100&channel=macro`）与本地 `output/bond-market-macro-impact-skill/*/` 目录：输出目录存在 ≠ 报告已发布，若发现"有 evidence 但无 report.md"或"有 report.md 但 RSS 无对应标题"的目录，说明上一期抓取完成但生成/推送中断，需补做——补做时**沿用该目录 evidence.json 的 analysis_date** 作为分析时点，不覆盖原目录，并在报告开头写明"实际生成于 X 日，本期为对 Y 日抓取的补做"。若公网快照接口返回 401（nginx basic auth 拦截该 location），按参考文档改直连 macro-backend 容器地址读取同一只读接口，不改 nginx。
 3. 阅读输出的 evidence.json 和 raw_snapshots.json：先看缺失、实际日期、观察点数量，再解释变化。逐指标取最近三个有效月份；当月未公布时用上期，不能把旧值冒充当月。日频比较采用分析日前 7/14/21/28 天快照，五个采样点不等于完整日线。
 4. 按框架分别分析增长、通胀、政策资金、信用需求和外部约束。先写事实与反证，再给整体、短端、长端、曲线四项结论；不把 A 股结论取反，不沿用旧综合模型固定权重。
 5. 阅读 `term_structure`：仅同日期、相同百分点口径的 10 年收益率与 10Y-2Y 利差可以反推 2 年收益率，结果标记“推导值”。DR007 是资金利率，不是短端国债收益率。没有可比期限数据时，曲线方向写无法判断。
 6. 有此前报告时比较最近一份，无则标记首次分析。在本次输出目录保存 report.md，引用原始与整理证据，不覆盖历史报告。
-7. 推送是必经步骤，不可省略：报告保存后运行 `python scripts/publish_report.py <report.md 路径> --title "<标题>" --insecure`。标题格式 `YYYY-MM-DD 利率债展望｜偏支持债券价格/中性分化/偏压制债券价格｜曲线趋陡/趋平/无明显方向`，日期与正文分析时点一致，第二段方向词必须出现在报告正文。质量告警在返回的 `quality_warnings` 中显示但默认继续推送；仅当用户明确要求硬门禁时加 `--strict`。标题与已发布条目完全相同（同日重跑且结论未变）时脚本返回 `duplicate: true`，属预期行为，不要重推；结论变化会体现在标题中，不受影响。推送失败时报告仍保留在输出目录，修复后重试即可。RSS 推送成功后脚本会自动追加推送一份到 macro 报告看板，结果看返回 JSON 的 `report_push` 字段：`ok`/`duplicate`/`failed: 原因`/`skipped_no_token`（token 读 `finance-macro/.env` 的 `MACRO_SIGNAL_UPLOAD_TOKEN`，缺失只告警跳过，RSS 仍算成功）；`failed` 时重跑整个脚本即可，RSS 侧 duplicate 检测与 macro 侧幂等会挡住重复。
+7. 推送是必经步骤，不可省略：报告保存后运行 `python scripts/publish_report.py <report.md 路径> --title "<标题>" --insecure`。**推送前必须先跑 `python scripts/verify_report.py <输出目录> "<完整标题>"`**（三道闸门：结构校验 / 数值重算 / 负值利差方向词语义），全部通过才允许真推送；这是零成本的本地校验，避免在 RSS 上留下正文残缺或数字错误的条目。标题格式 `YYYY-MM-DD 利率债展望｜偏支持债券价格/中性分化/偏压制债券价格｜曲线趋陡/趋平/无明显方向`，日期与正文分析时点一致，第二段方向词必须出现在报告正文。质量告警在返回的 `quality_warnings` 中显示但默认继续推送；仅当用户明确要求硬门禁时加 `--strict`。标题与已发布条目完全相同（同日重跑且结论未变）时脚本返回 `duplicate: true`，属预期行为，不要重推；结论变化会体现在标题中，不受影响。推送失败时报告仍保留在输出目录，修复后重试即可。RSS 推送成功后脚本会自动追加推送一份到 macro 报告看板，结果看返回 JSON 的 `report_push` 字段：`ok`/`duplicate`/`failed: 原因`/`skipped_no_token`（token 读 `finance-macro/.env` 的 `MACRO_SIGNAL_UPLOAD_TOKEN`，缺失只告警跳过，RSS 仍算成功）；`failed` 时重跑整个脚本即可，RSS 侧 duplicate 检测与 macro 侧幂等会挡住重复。**推送后必须回读校验**：`GET /rss/api/rss-relay/posts?limit=100&channel=macro` 取回正文与本地 report.md 逐字符比对（注意列表接口不返回 `detail_url`，正文在 `content` 字段；`detail_url` 是 Next.js SPA 外壳，在其 HTML 里 grep 正文必然失败）。
 
 ## 数据判断
 
