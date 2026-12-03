@@ -293,6 +293,7 @@ def _item_row(it: dict) -> dict:
         "deal_score": ref.get("deal_score"),
         "deal_label": ref.get("deal_label"),
         "reason": ai.get("reason", ""),
+        "recommended": bool(ai.get("is_recommended")) if ai.get("is_recommended") is not None else None,
         "matched": ai.get("matched_keywords") or [],
         "source": ai.get("analysis_source", ""),
     }
@@ -318,7 +319,8 @@ def _render_md(rows: list[dict], *, since: str, total_seen: int) -> str:
         lines.append(f"- **卖家**：{'，'.join(seller_bits)}")
         if r["reason"]:
             src = "AI" if r["source"] == "ai" else "关键词"
-            lines.append(f"- **判定**：{src}推荐 —— {r['reason']}")
+            mark = "✅推荐" if r["recommended"] else ("不推荐" if r["recommended"] is False else "待定")
+            lines.append(f"- **判定**：{mark}（{src}）—— {r['reason']}")
         if r["image"]:
             lines.append(f"- ![商品图]({r['image']})")
         lines.append("")
@@ -354,7 +356,11 @@ def _collect(args: argparse.Namespace) -> tuple[str, list[dict], int]:
         if items:
             newest_seen = max(newest_seen, max(i.get("爬取时间", "") for i in items))
         all_rows.extend(kept)
-    all_rows.sort(key=lambda r: (r["deal_score"] if r["deal_score"] is not None else -1), reverse=True)
+    all_rows.sort(key=lambda r: (r["recommended"] is True,
+                                 r["deal_score"] if r["deal_score"] is not None else -1),
+                  reverse=True)
+    if getattr(args, "recommended_only", False):
+        all_rows = [r for r in all_rows if r["recommended"] is True]
     rows = all_rows if args.full else all_rows[: args.top]
     return _render_md(rows, since="".join(sorted({r["crawl"] for r in rows})[-1:] if rows else []) or "",
                       total_seen=len(all_rows)), all_rows, ("" if args.full else newest_seen)
@@ -677,7 +683,8 @@ def main() -> None:
         c = sub.add_parser(name, help=f"汇总增量结果{'并推 RSS' if name == 'publish' else ''}")
         c.add_argument("--task-name", help="只汇总该任务；默认全部启用任务")
         c.add_argument("--full", action="store_true", help="忽略水位线全量汇总")
-        c.add_argument("--top", type=int, default=7, help="按捡漏分展示前 N 条(默认 7)")
+        c.add_argument("--top", type=int, default=7, help="展示前 N 条(默认 7)；已按「推荐优先 → 捡漏分」排序")
+        c.add_argument("--recommended-only", action="store_true", help="只保留 AI 判定为推荐的商品")
         c.add_argument("--output", help="Markdown 输出路径")
         if name == "report":
             c.add_argument("--print", action="store_true", help="输出 Markdown 到 stdout")
