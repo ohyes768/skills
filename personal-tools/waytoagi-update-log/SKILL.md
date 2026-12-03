@@ -1,6 +1,6 @@
 ---
 name: waytoagi-update-log
-description: 自动追踪WaytoAGI知识库近7日更新日志，整理指定日期的文章列表（标题、说明、飞书Wiki链接）。当用户说"查看WaytoAGI更新日志"、"整理近7日文章"、"获取昨日文章"、"追踪WaytoAGI文章更新"时触发。
+description: 自动追踪WaytoAGI知识库近7日更新日志，整理指定日期的文章列表（RSS 全文版：原文链接置顶 + 全文正文；钉钉摘要版：标题、说明、链接）。当用户说"查看WaytoAGI更新日志"、"整理近7日文章"、"获取昨日文章"、"追踪WaytoAGI文章更新"时触发。
 ---
 
 # WaytoAGI 更新日志追踪
@@ -11,12 +11,13 @@ description: 自动追踪WaytoAGI知识库近7日更新日志，整理指定日�
 
 ## 输出格式
 
-每个条目包含：
+RSS 条目为**全文版**（原文链接置顶 + 全文正文，阅读器内直接读、无需跳转）；钉钉群推**摘要版**（保持精简）。每个条目包含：
 - **标题**：文章标题
-- **说明**：一句话描述（从日志正文提取）
-- **链接**：
+- **链接**（置顶）：
   - **微信来源** → 提供微信原文链接 + 飞书Wiki备份链接（微信为主，Wiki作备）
   - **非微信来源**（博客、播客、社区等）→ 直接使用飞书Wiki链接
+- **正文**（仅 RSS）：Step 4 获取的 Wiki 文档全文（Markdown）
+- **说明**（仅钉钉）：一句话描述（从日志正文提取）
 
 ## 工作流程
 
@@ -57,25 +58,58 @@ description: 自动追踪WaytoAGI知识库近7日更新日志，整理指定日�
 
 每个条目是 `<mention-doc>` 格式，包含 `token="{wiki_node_token}"`。
 
-### Step 4：提取文章链接
+### Step 4：提取文章链接与全文
 
 从 `<mention-doc token="XXX">` 中提取 `token` 即为Wiki节点token，组合Wiki链接：
 `https://waytoagi.feishu.cn/wiki/{token}`
 
-**然后检测来源（重要！）：**
+**然后检测来源并保留全文（重要！）：**
 
 1. 用 `feishu_fetch_doc` 获取该文章Wiki页面的完整内容
-2. 在文档中查找 `> 🔗 原文链接：` 或 `🔗 原文链接：` 开头的行，提取微信/原站链接
-3. 判断逻辑：
+2. **保留全文**：把正文转成 Markdown（保留标题层级、列表、表格、引用），RSS 条目正文直接用它；不要提取完链接就把正文丢掉
+3. **图片必须落地为真实可访问的 URL（2026-12-03 起强制，此前配图只剩 alt 文字描述）**：
+   - `feishu_fetch_doc` 返回的是 Lark-flavored XML，图片是 `<img name="…" alt="AI描述" mime="…" src="{file_token}"/>` 占位标签——**`src` 才是 file_token，`alt` 只是飞书自动生成的文字描述，不是图片**
+   - 对每个 `<img src="{token}">`：先调 `feishu_doc_media`（action=download, resource_type=media, resource_token={token}, output_path=/tmp/w2a_img/{token}.png）下载原图
+   - 再上传中转：`curl -X PUT "https://web.duomi77.cn:9443/rss/api/rss-relay/image/{deterministic_id}" -H "Content-Type: {mime}" --data-binary @下载文件`，`{deterministic_id}` 用 `w2a-{mention-doc token 前 12 位}-{序号}`（同文章重跑幂等，不产生重复图片）
+   - 上传成功返回 `{"url": "https://web.duomi77.cn:9443/rss/api/rss-relay/image/…"}`，把正文里的 `<img …src="{token}"…/>` 整个替换成 `![{alt 前 80 字}]({url})`
+   - **禁止**直接输出 `https://feishu.cn/file/…` 或 `waytoagi.feishu.cn/file/…` 链接——它们 302 跳登录页，RSS 阅读器加载必失败，退化成显示 alt 文字（这正是 2026-12-03 前配图全变成文字描述的原因）
+   - 下载或上传失败的单张图：降级为一行 `> 🖼 图：{alt 前 60 字}…（原图见原文）`，不要中断整篇
+4. 在文档中查找 `> 🔗 原文链接：` 或 `🔗 原文链接：` 开头的行，提取微信/原站链接
+5. 判断逻辑：
    - 如果原文链接包含 `weixin.qq.com` 或 `mp.weixin.qq.com` → **微信来源**
    - 否则 → **非微信来源**
-4. 来源决定输出：
+6. 来源决定输出：
    - 微信来源 → 输出微信原文链接（优先），Wiki链接作备
    - 非微信来源 → 仅输出Wiki链接
 
 ### Step 5：输出结果
 
-按日期分组输出，每篇文章格式：
+每篇文章准备两个版本：
+
+**A. RSS 全文版**（进入 Relay 的 `content` 字段；原文链接置顶，阅读器内直接读全文）：
+
+微信来源：
+```
+**序号**. 《标题》
+
+🔗 微信原文：https://mp.weixin.qq.com/... ｜ Wiki备份：https://waytoagi.feishu.cn/wiki/...
+
+<Step 4 保留的全文 Markdown 正文>
+```
+
+非微信来源：
+```
+**序号**. 《标题》
+
+🔗 原文（Wiki）：https://waytoagi.feishu.cn/wiki/...
+
+<Step 4 保留的全文 Markdown 正文>
+```
+
+全文超过约 20000 字时截断正文，并在末尾注明"⚠️ 全文过长已截断，点击上方链接阅读完整原文"。
+
+**B. 钉钉摘要版**（写入 `/tmp/waytoagi-dingtalk.md`；群消息保持精简，不发全文）：
+
 ```
 **序号**. 《标题》
 
@@ -86,14 +120,7 @@ description: 自动追踪WaytoAGI知识库近7日更新日志，整理指定日�
 🔗 飞书Wiki：https://waytoagi.feishu.cn/wiki/...
 ```
 
-或（适用于非微信来源）：
-```
-**序号**. 《标题》
-
-📝 说明文字
-
-🔗 飞书Wiki：https://waytoagi.feishu.cn/wiki/...
-```
+非微信来源省略微信原文行，仅保留 Wiki 链接。
 
 **汇总标题行格式**：`## 📅 WaytoAGI 更新日志 · X月X日 更新 N 篇`
 
@@ -103,7 +130,7 @@ description: 自动追踪WaytoAGI知识库近7日更新日志，整理指定日�
 
 先安装公共 `rss-relay-publish` skill，并按其 [接入说明](../../knowledge/rss-relay-publish/references/integration.md) 配置 `RSS_RELAY_SKILL_DIR`（独立发布包可按同名公共 skill 定位）。不再手写 HTTP POST。
 
-将 Step 5 的待发布文章准备为 UTF-8 JSON 数组，每项包含 `token`（mention-doc）、`title`、`content`（说明和链接）、`url`（微信原文优先，否则 Wiki）。运行：
+将 Step 5 的待发布文章准备为 UTF-8 JSON 数组，每项包含 `token`（mention-doc）、`title`、`content`（**RSS 全文版**：原文链接置顶 + 全文 Markdown 正文）、`url`（微信原文优先，否则 Wiki）。运行：
 
 ```bash
 python scripts/publish_articles.py --articles-json /path/to/articles.json
@@ -178,7 +205,7 @@ node scripts/send_dingtalk.js < "<正文.md>"
 ## 注意事项
 
 - 文档可能很长（>50000字符），使用 `feishu_fetch_doc` 时关注"近7日更新日志"附近的区块
-- 每条文章可能有配图，忽略图片只提取文字内容
+- 配图处理见 Step 4 第 3 步：下载 → 上传 relay → 替换 URL，不允许留下 feishu.cn/file 死链；图片行（`![]()`）仍不出现在钉钉摘要版
 - 如果某日期无文章，输出"该日期无更新文章"
 - **链接策略（核心规则）**：
   - 微信来源 → 微信原文链接为主，Wiki链接作备
