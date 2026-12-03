@@ -17,7 +17,7 @@ description: 读取宏观聚合快照 API，分析未来四周国内利率债整
 4. 按框架分别分析增长、通胀、政策资金、信用需求和外部约束。先写事实与反证，再给整体、短端、长端、曲线四项结论；不把 A 股结论取反，不沿用旧综合模型固定权重。
 5. 阅读 `term_structure`：仅同日期、相同百分点口径的 10 年收益率与 10Y-2Y 利差可以反推 2 年收益率，结果标记“推导值”。DR007 是资金利率，不是短端国债收益率。没有可比期限数据时，曲线方向写无法判断。
 6. 有此前报告时比较最近一份，无则标记首次分析。在本次输出目录保存 report.md，引用原始与整理证据，不覆盖历史报告。
-7. 推送是必经步骤，不可省略：报告保存后运行 `python scripts/publish_report.py <report.md 路径> --title "<标题>" --insecure`。**推送前必须先跑 `python scripts/verify_report.py <输出目录> "<完整标题>"`**（三道闸门：结构校验 / 数值重算 / 负值利差方向词语义），全部通过才允许真推送；这是零成本的本地校验，避免在 RSS 上留下正文残缺或数字错误的条目。标题格式 `YYYY-MM-DD 利率债展望｜偏支持债券价格/中性分化/偏压制债券价格｜曲线趋陡/趋平/无明显方向`，日期与正文分析时点一致，第二段方向词必须出现在报告正文。质量告警在返回的 `quality_warnings` 中显示但默认继续推送；仅当用户明确要求硬门禁时加 `--strict`。标题与已发布条目完全相同（同日重跑且结论未变）时脚本返回 `duplicate: true`，属预期行为，不要重推；结论变化会体现在标题中，不受影响。推送失败时报告仍保留在输出目录，修复后重试即可。RSS 推送成功后脚本会自动追加推送一份到 macro 报告看板，结果看返回 JSON 的 `report_push` 字段：`ok`/`duplicate`/`failed: 原因`/`skipped_no_token`（token 读 `finance-macro/.env` 的 `MACRO_SIGNAL_UPLOAD_TOKEN`，缺失只告警跳过，RSS 仍算成功）；`failed` 时重跑整个脚本即可，RSS 侧 duplicate 检测与 macro 侧幂等会挡住重复。**推送后必须回读校验**：`GET /rss/api/rss-relay/posts?limit=100&channel=macro` 取回正文与本地 report.md 逐字符比对（注意列表接口不返回 `detail_url`，正文在 `content` 字段；`detail_url` 是 Next.js SPA 外壳，在其 HTML 里 grep 正文必然失败）。
+7. 推送是必经步骤，不可省略：报告保存后运行 `python scripts/publish_report.py <report.md 路径> --title "<标题>" --insecure`。**推送前必须先跑 `python scripts/verify_report.py <输出目录> "<完整标题>"`**（三道闸门：结构校验 / 声明数字重算回查 / 负值利差方向词语义；第二道闸门读取输出目录下**必需的 `claims.json`**，见下文「数字声明文件」），全部通过才允许真推送；这是零成本的本地校验，避免在 RSS 上留下正文残缺或数字错误的条目。标题格式 `YYYY-MM-DD 利率债展望｜偏支持债券价格/中性分化/偏压制债券价格｜曲线趋陡/趋平/无明显方向`，日期与正文分析时点一致，第二段方向词必须出现在报告正文。质量告警在返回的 `quality_warnings` 中显示但默认继续推送；仅当用户明确要求硬门禁时加 `--strict`。标题与已发布条目完全相同（同日重跑且结论未变）时脚本返回 `duplicate: true`，属预期行为，不要重推；结论变化会体现在标题中，不受影响。推送失败时报告仍保留在输出目录，修复后重试即可。RSS 推送成功后脚本会自动追加推送一份到 macro 报告看板，结果看返回 JSON 的 `report_push` 字段：`ok`/`duplicate`/`failed: 原因`/`skipped_no_token`（token 读 `finance-macro/.env` 的 `MACRO_SIGNAL_UPLOAD_TOKEN`，缺失只告警跳过，RSS 仍算成功）；`failed` 时重跑整个脚本即可，RSS 侧 duplicate 检测与 macro 侧幂等会挡住重复。**推送后必须回读校验**：`GET /rss/api/rss-relay/posts?limit=100&channel=macro` 取回正文与本地 report.md 逐字符比对（注意列表接口不返回 `detail_url`，正文在 `content` 字段；`detail_url` 是 Next.js SPA 外壳，在其 HTML 里 grep 正文必然失败）。
 
 ## 数据判断
 
@@ -29,6 +29,27 @@ description: 读取宏观聚合快照 API，分析未来四周国内利率债整
 - 交易活跃度、两融及 VIX 仅作风险偏好辅助；成交额不是净流入，股债也可能同涨同跌。北向是成交额，南向为港股资金活动。
 - 本 API 无国债发行供给、期限溢价、债券仓位、信用利差、超长端行情或具体券久期。明确这些盲区，不能编造供给冲击、30 年行情、机构拥挤或杠杆策略。
 - 历史月度记录可能修订，指定过去日期不构成无前视偏差回测。缺少实际行情与持仓参数，不测算具体券总回报。
+
+## 数字声明文件 claims.json（推送前闸门的必需输入）
+
+`scripts/verify_report.py` 的第二道闸门不再硬编码固定几个数字，而是**读取本次输出目录下的 `claims.json`**，把报告里引用的每个数字按"序列键 + 日期"声明出来，由脚本从 `evidence.json` 重算并回查报告正文。**没有 `claims.json` 直接判失败**，所以它和 `report.md` 一样是本期产出目录的必需文件。
+
+写法（放输出目录，与 `report.md` 同级）：
+
+```json
+[
+  {"key": "liquidity.cn_10y", "date": "2026-11-30", "kind": "level"},
+  {"key": "liquidity.cn_10y", "from": "2026-11-23", "to": "2026-11-30", "kind": "bp"},
+  {"key": "@derived_2y", "from": "2026-11-23", "to": "2026-11-30", "kind": "bp"},
+  {"key": "external_pressure.cn_us_10y_spread", "from": "2026-11-23", "to": "2026-11-30", "kind": "direction"}
+]
+```
+
+- **只声明"报告里确实写了的数字"**：声明了但正文没出现的，闸门会报 `absent`（这是真阳性，说明声明与正文不符）；正文写了但没声明的，闸门不管——所以要把本期引用的数字尽量都列进去。
+- 四种 `kind`：`level`（某日期的取值）、`bp`（变化量，单位 bp）、`unit`（该序列自身单位的变化，如指数点／百分点）、`direction`（走阔／收窄方向词，第三道闸门校验）。
+- `@derived_2y` 是推导 2 年收益率（10Y − 利差）的特殊键。
+- 数字与单位之间可有空格（`2626.92 亿`）、单位可省略（`49.3`）、精度可与证据不同（`4.2021`）；但 `0.11` 不能顶替 `0.1`。
+- 方向词类数字在报告里通常写成不带符号的量（"收窄 3.00bp"），闸门按方向词判定，不要求负号。
 
 ## 输出格式
 
