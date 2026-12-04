@@ -74,6 +74,15 @@ RSS 条目为**全文版**（原文链接置顶 + 全文正文，阅读器内直
    - 上传成功返回 `{"url": "https://web.duomi77.cn:9443/rss/api/rss-relay/image/…"}`，把正文里的 `<img …src="{token}"…/>` 整个替换成 `![{alt 前 80 字}]({url})`
    - **禁止**直接输出 `https://feishu.cn/file/…` 或 `waytoagi.feishu.cn/file/…` 链接——它们 302 跳登录页，RSS 阅读器加载必失败，退化成显示 alt 文字（这正是 2026-12-03 前配图全变成文字描述的原因）
    - 下载或上传失败的单张图：降级为一行 `> 🖼 图：{alt 前 60 字}…（原图见原文）`，不要中断整篇
+   - ⚠️ **2026-12-04 实测：当前凭据下飞书配图下载端完全不可用** → 走**整篇级降级**：
+     `docs:document.media:download` 是**用户级 scope**，bot 身份没有；`lark-cli` 用户身份 token 缺失
+     （`auth status` → user identity missing）；openclaw 存的 UAT 全部过期且 refresh 返 `20014`；
+     `feishu.cn/file/<token>` 直连 301→404；`drive +export` 也缺 scope。
+     → 此时**不要**逐张重试下载，把该篇所有 `![](https://feishu.cn/file/xxx)` **整篇折叠成一行**：
+     `> 🖼 本文含 N 张配图（飞书配图需登录态访问，无法内嵌到 RSS；请通过上方原文 / Wiki 链接查看原图）`
+     （2026-12-04：7 篇共移除 92 条死链，正文文字完整保留 → 优于 12-03 前的 92 个 alt 文字占位）。
+     → relay 的 `PUT /rss/api/rss-relay/image/{id}` 端点**可用（201）**，只差下载端；
+     补上 `docs:document.media:download` + `drive:drive:readonly` scope 后本流程即可恢复。
 4. 在文档中查找 `> 🔗 原文链接：` 或 `🔗 原文链接：` 开头的行，提取微信/原站链接
 5. 判断逻辑：
    - 如果原文链接包含 `weixin.qq.com` 或 `mp.weixin.qq.com` → **微信来源**
