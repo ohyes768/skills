@@ -58,6 +58,10 @@ def fetch(base: str) -> dict:
     return payload["data"]
 
 
+def fmt_price(v) -> str:
+    return f"{v:,.0f}" if isinstance(v, (int, float)) else "—"
+
+
 def summary(data: dict) -> str:
     lines = []
     month = data.get("month") or "—"
@@ -68,9 +72,9 @@ def summary(data: dict) -> str:
         mom = s.get("mom_percent")
         mom_text = f"{mom:+.2f}%" if isinstance(mom, (int, float)) else "—"
         lines.append(
-            f"- {s['name']}: 当月({s.get('month')}) {cur.get('avg_price') or '—'} 元/㎡"
+            f"- {s['name']}: 当月({s.get('month')}) {fmt_price(cur.get('avg_price'))} 元/㎡"
             f" · {cur.get('community_count')} 小区 · 签约 {cur.get('deal_count') if cur.get('deal_count') is not None else '—'} 套"
-            f" | 上月({s.get('previous_month')}) {prev.get('avg_price') or '—'} 元/㎡ · 环比 {mom_text}")
+            f" | 上月({s.get('previous_month')}) {fmt_price(prev.get('avg_price'))} 元/㎡ · 环比 {mom_text}")
     ls = data.get("latest_signings")
     if ls:
         lines.append(f"- 区域近30日签约: {ls['total']} 套（采集于 {ls.get('captured_date') or ls.get('month')}）")
@@ -83,7 +87,7 @@ def summary(data: dict) -> str:
     if rt:
         first, last = rt[0], rt[-1]
         lines.append(f"- 区域月度均价: {first['month']} → {last['month']} 共 {len(rt)} 个月，"
-                     f"最新 {last['avg_price']} 元/㎡（{last['community_count']} 小区）")
+                     f"最新 {fmt_price(last['avg_price'])} 元/㎡（{last['community_count']} 小区）")
     return "\n".join(lines)
 
 
