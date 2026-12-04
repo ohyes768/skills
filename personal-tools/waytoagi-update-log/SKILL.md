@@ -67,22 +67,13 @@ RSS 条目为**全文版**（原文链接置顶 + 全文正文，阅读器内直
 
 1. 用 `feishu_fetch_doc` 获取该文章Wiki页面的完整内容
 2. **保留全文**：把正文转成 Markdown（保留标题层级、列表、表格、引用），RSS 条目正文直接用它；不要提取完链接就把正文丢掉
-3. **图片必须落地为真实可访问的 URL（2026-12-03 起强制，此前配图只剩 alt 文字描述）**：
-   - `feishu_fetch_doc` 返回的是 Lark-flavored XML，图片是 `<img name="…" alt="AI描述" mime="…" src="{file_token}"/>` 占位标签——**`src` 才是 file_token，`alt` 只是飞书自动生成的文字描述，不是图片**
-   - 对每个 `<img src="{token}">`：先调 `feishu_doc_media`（action=download, resource_type=media, resource_token={token}, output_path=/tmp/w2a_img/{token}.png）下载原图
-   - 再上传中转：`curl -X PUT "https://web.duomi77.cn:9443/rss/api/rss-relay/image/{deterministic_id}" -H "Content-Type: {mime}" --data-binary @下载文件`，`{deterministic_id}` 用 `w2a-{mention-doc token 前 12 位}-{序号}`（同文章重跑幂等，不产生重复图片）
-   - 上传成功返回 `{"url": "https://web.duomi77.cn:9443/rss/api/rss-relay/image/…"}`，把正文里的 `<img …src="{token}"…/>` 整个替换成 `![{alt 前 80 字}]({url})`
-   - **禁止**直接输出 `https://feishu.cn/file/…` 或 `waytoagi.feishu.cn/file/…` 链接——它们 302 跳登录页，RSS 阅读器加载必失败，退化成显示 alt 文字（这正是 2026-12-03 前配图全变成文字描述的原因）
-   - 下载或上传失败的单张图：降级为一行 `> 🖼 图：{alt 前 60 字}…（原图见原文）`，不要中断整篇
-   - ⚠️ **2026-12-04 实测：当前凭据下飞书配图下载端完全不可用** → 走**整篇级降级**：
-     `docs:document.media:download` 是**用户级 scope**，bot 身份没有；`lark-cli` 用户身份 token 缺失
-     （`auth status` → user identity missing）；openclaw 存的 UAT 全部过期且 refresh 返 `20014`；
-     `feishu.cn/file/<token>` 直连 301→404；`drive +export` 也缺 scope。
-     → 此时**不要**逐张重试下载，把该篇所有 `![](https://feishu.cn/file/xxx)` **整篇折叠成一行**：
-     `> 🖼 本文含 N 张配图（飞书配图需登录态访问，无法内嵌到 RSS；请通过上方原文 / Wiki 链接查看原图）`
-     （2026-12-04：7 篇共移除 92 条死链，正文文字完整保留 → 优于 12-03 前的 92 个 alt 文字占位）。
-     → relay 的 `PUT /rss/api/rss-relay/image/{id}` 端点**可用（201）**，只差下载端；
-     补上 `docs:document.media:download` + `drive:drive:readonly` scope 后本流程即可恢复。
+3. **图片一律降级为占位说明（2026-12-04 定案，不再尝试下载）**：
+   - `feishu_fetch_doc` 返回的 Lark-flavored XML 里，图片是 `<img name="…" alt="AI描述" mime="…" src="{file_token}"/>` 占位标签
+   - **不要**尝试下载图片、**不要**上传 relay、**禁止**输出 `https://feishu.cn/file/…` 或 `waytoagi.feishu.cn/file/…` 死链（302 跳登录页，阅读器加载必失败）
+   - 处理规则：每张 `<img …>` 在原位置替换为一行 `> 🖼 图：{alt 前 60 字}…`；若该篇图片 ≥ 3 张，改为整篇折叠一行 `> 🖼 本文含 N 张配图（请通过上方原文 / Wiki 链接查看原图）`，避免图注淹没正文
+   - alt 是飞书自动生成的图片文字描述，用它做占位说明正合适；alt 为空时写 `> 🖼 （此处原文有一张配图，见原文链接）`
+   - `<figure>` 视频/文件块同理：删除标签，仅在原位置留一行 `> 🎬 原文此处含视频/附件，请通过原文链接查看`
+   - 历史背景：飞书素材下载权限独立于文档阅读权，仅协作者/owner 可授；waytoagi 是第三方知识库（用户只是链接阅读者），`docs:document.media:download` 用户级 scope + lark-cli 用户授权（2026-12-04 已完成）均无法取得素材导出权——此路对第三方文档永久不通，不要再试
 4. 在文档中查找 `> 🔗 原文链接：` 或 `🔗 原文链接：` 开头的行，提取微信/原站链接
 5. 判断逻辑：
    - 如果原文链接包含 `weixin.qq.com` 或 `mp.weixin.qq.com` → **微信来源**
@@ -214,7 +205,7 @@ node scripts/send_dingtalk.js < "<正文.md>"
 ## 注意事项
 
 - 文档可能很长（>50000字符），使用 `feishu_fetch_doc` 时关注"近7日更新日志"附近的区块
-- 配图处理见 Step 4 第 3 步：下载 → 上传 relay → 替换 URL，不允许留下 feishu.cn/file 死链；图片行（`![]()`）仍不出现在钉钉摘要版
+- 配图处理见 Step 4 第 3 步：一律降级为占位图注（`> 🖼 …`），不下载、不上传、不留 feishu.cn/file 死链；图片行（`![]()`）仍不出现在钉钉摘要版
 - 如果某日期无文章，输出"该日期无更新文章"
 - **链接策略（核心规则）**：
   - 微信来源 → 微信原文链接为主，Wiki链接作备
