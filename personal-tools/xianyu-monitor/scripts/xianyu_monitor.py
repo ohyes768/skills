@@ -4,6 +4,7 @@
 对接闲鱼智能监控机器人 (http://192.168.31.73:8010, FastAPI v2.0.0)：
   wish     新建监控任务（许愿）
   wishes   列出全部许愿与运行状态
+  check    闲鱼登录态健康检查（--passive 本地启发式；默认真实触发抓取验证）
   remove   取消许愿（买到后删除任务；--pause 仅停用保留配置）
   report   拉取结果并汇总为 Markdown（增量，按本地水位线 state）
   publish  report + 通过公共 rss-relay-publish CLI 推送 RSS
@@ -19,6 +20,7 @@ import os
 import ssl
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -164,6 +166,8 @@ def cmd_wishes(args: argparse.Namespace) -> None:
         print(f"{t['id']:>3}  {'▶' if t.get('is_running') else '·':^4}  {'✓' if t.get('enabled') else '✗':^4}"
               f"  {t.get('decision_mode', ''):^7}  {price:^9}  {str(total):>5}  {last_fmt:^16}"
               f"  {t['task_name']} / {t['keyword']} / {t.get('region') or '-'} / {t.get('cron') or '-'}")
+    # 登录态启发式告警（纯本地判断，dash 已拉过时复用）
+    _print_warnings(_health_warnings(tasks, dash), action="wishes")
 
 
 def _find_task(task_id: int | None, name: str | None) -> dict:
@@ -230,6 +234,348 @@ def _cleanup_results(task_name: str, keyword: str) -> None:
     for key in [task_name, keyword]:
         marks.pop(key, None)
     f.write_text(json.dumps(marks, ensure_ascii=False, indent=1), "utf-8")
+
+
+# ---------------------------------------------------------------- 登录态健康
+
+# 服务端 src/scraper.py 抛 LoginRequiredError（passport/mini_login 重定向）时会打印这些串；
+# src/parsers.py 在 API 响应里找不到 resultList 时只 print 一行、**不抛异常**——
+# 所以"抓不到货"是静默的，必须靠日志标记 + 抓取时间停滞来判断。
+LOGIN_MARKERS = (
+    "Login required",
+    "passport.goofish.com",
+    "mini_login",
+    "检测到登录失效",
+    "登录状态可能已失效",
+)
+RISK_MARKERS = (
+    "baxia-dialog",
+    "J_MIDDLEWARE_FRAME_WIDGET",
+    "检测到风控或验证触发",
+    "RiskControlError",
+)
+STATE_MISSING_MARKERS = ("未找到可用的登录状态文件", "登录状态文件不存在")
+EMPTY_RESULT_MARKERS = ("API响应中未找到商品列表", "resultList")
+AI_MARKERS = ("AI客户端未初始化", "任务未配置AI prompt")
+GENERIC_ERROR_MARKERS = (
+    "任务运行失败",
+    "本次尝试失败",
+    "爬取过程中发生未知错误",
+    "操作超时错误",
+)
+SUCCESS_MARKERS = ("正常结束，本次运行共处理了", "任务执行完毕")
+
+# 失败熔断状态文件（服务端 src/failure_guard.py 落盘，宿主 logs/ 卷可读）
+GUARD_FILE_CANDIDATES = (
+    os.environ.get("XIANYU_GUARD_FILE", ""),
+    os.path.expanduser("~/ai-goofish-monitor/logs/task-failure-guard.json"),
+)
+STALL_GRACE_HOURS = float(os.environ.get("XIANYU_STALL_GRACE_HOURS", "2"))
+
+
+def _parse_ts(value: object) -> datetime | None:
+    """解析服务端时间戳（ISO8601，可能带 Z / 偏移 / 无时区），统一到 CST。"""
+    if not value:
+        return None
+    s = str(value).strip().replace("Z", "+00:00")
+    for cand in (s, s.replace(" ", "T")):
+        try:
+            dt = datetime.fromisoformat(cand)
+        except ValueError:
+            continue
+        if dt.tzinfo is None:  # 服务端落库多为本地时间，按 CST 解释
+            dt = dt.replace(tzinfo=CST)
+        return dt.astimezone(CST)
+    return None
+
+
+def _cron_field_values(field: str, lo: int, hi: int) -> set[int] | None:
+    """展开 cron 字段；'*' 返回 None 表示不限制。"""
+    field = field.strip()
+    if field in ("*", "?"):
+        return None
+    out: set[int] = set()
+    for part in field.split(","):
+        step = 1
+        if "/" in part:
+            part, _, step_s = part.partition("/")
+            try:
+                step = max(1, int(step_s))
+            except ValueError:
+                return None
+        if part in ("*", "?"):
+            rng = range(lo, hi + 1)
+        elif "-" in part:
+            a, _, b = part.partition("-")
+            try:
+                rng = range(int(a), int(b) + 1)
+            except ValueError:
+                return None
+        else:
+            try:
+                out.add(int(part))
+            except ValueError:
+                return None
+            continue
+        out.update(rng.start + i for i in range(0, len(rng), step))
+    return {v for v in out if lo <= v <= hi} or None
+
+
+def _cron_next(expr: str, after: datetime) -> datetime | None:
+    """5 段 cron 在 after 之后的下一次触发时间（Vixie 语义：dom 与 dow 都限定时取或）。"""
+    parts = (expr or "").split()
+    if len(parts) != 5:
+        return None
+    minutes = _cron_field_values(parts[0], 0, 59)
+    hours = _cron_field_values(parts[1], 0, 23)
+    doms = _cron_field_values(parts[2], 1, 31)
+    months = _cron_field_values(parts[3], 1, 12)
+    dows_raw = _cron_field_values(parts[4], 0, 7)
+    dows = None if dows_raw is None else {(d - 1) % 7 for d in dows_raw}  # cron 0=周日 → python weekday
+    if minutes is None:
+        minutes = set(range(60))
+    if hours is None:
+        hours = set(range(24))
+    base = after.astimezone(CST).replace(second=0, microsecond=0)
+    for day in range(0, 400):
+        d = base + timedelta(days=day)
+        if months is not None and d.month not in months:
+            continue
+        dom_ok = doms is None or d.day in doms
+        dow_ok = dows is None or d.weekday() in dows
+        if doms is not None and dows is not None:
+            if not (dom_ok or dow_ok):
+                continue
+        elif not (dom_ok and dow_ok):
+            continue
+        for h in sorted(hours):
+            for m in sorted(minutes):
+                cand = d.replace(hour=h, minute=m)
+                if cand > base:
+                    return cand
+    return None
+
+
+def _read_guard() -> dict:
+    """读取服务端失败熔断状态；不可读时返回 {}（不阻塞主流程）。"""
+    for cand in GUARD_FILE_CANDIDATES:
+        if cand and os.path.isfile(cand):
+            try:
+                data = json.loads(Path(cand).read_text("utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict):
+                return data.get("tasks", {}) or {}
+    return {}
+
+
+def _dashboard_map() -> dict:
+    try:
+        summary = _ok(*_request("GET", "/api/dashboard/summary", timeout=10),
+                      action="获取看板统计").get("task_summaries", [])
+    except SystemExit:
+        return {}
+    return {s.get("task_id"): s for s in summary}
+
+
+def _health_warnings(tasks: list[dict], dash: dict | None = None,
+                     *, now: datetime | None = None) -> list[str]:
+    """纯本地启发式：判断闲鱼登录态是否疑似失效。不请求闲鱼，cron 里可放心调用。"""
+    now = now or datetime.now(CST)
+    dash = dash if dash is not None else _dashboard_map()
+    guard = _read_guard()
+    warns: list[str] = []
+    for t in tasks:
+        tname, tid = t.get("task_name", "?"), t.get("id")
+        if not t.get("enabled") or t.get("is_running"):
+            continue
+        g = guard.get(tname) or {}
+        reason = str(g.get("last_failure_reason") or "")
+        paused = _parse_ts(g.get("paused_until"))
+        if g.get("consecutive_failures"):
+            kind = "登录态失效" if any(m in reason for m in LOGIN_MARKERS) else "抓取失败"
+            tail = f"；已熔断暂停到 {paused:%Y-%m-%d %H:%M}" if paused and paused > now else ""
+            warns.append(f"任务「{tname}」连续失败 {g['consecutive_failures']} 次（{kind}）："
+                         f"{reason[:120] or '原因未记录'}{tail}")
+            continue
+        cron = (t.get("cron") or "").strip()
+        if not cron:
+            continue
+        last = _parse_ts((dash.get(tid) or {}).get("latest_crawl_time"))
+        if last is None:
+            warns.append(f"任务「{tname}」有 cron（{cron}）但从未抓到过商品——"
+                         f"先用 check 确认是否闲鱼登录态失效")
+            continue
+        nxt = _cron_next(cron, last)
+        if nxt and now > nxt + timedelta(hours=STALL_GRACE_HOURS):
+            hrs = (now - nxt).total_seconds() / 3600
+            warns.append(f"任务「{tname}」最近抓取停在 {last:%Y-%m-%d %H:%M}，"
+                         f"本该 {nxt:%m-%d %H:%M} 抓取却已逾期 {hrs:.0f} 小时——"
+                         f"疑似闲鱼登录态失效或风控，先跑 check 确认")
+    return warns
+
+
+def _print_warnings(warns: list[str], *, action: str) -> None:
+    if not warns:
+        return
+    print(f"[xianyu-monitor] ⚠️ {action}：发现 {len(warns)} 项疑似登录态/抓取异常", file=sys.stderr)
+    for w in warns:
+        print(f"  - {w}", file=sys.stderr)
+    print("  确认方式：python3 xianyu_monitor.py check --task-name <任务名>（会真实触发一次抓取）",
+          file=sys.stderr)
+
+
+def _log_pos(task_id: int) -> int:
+    status, body = _request("GET", f"/api/logs?from_pos=0&task_id={task_id}", timeout=15)
+    if status >= 400 or not isinstance(body, dict):
+        return 0
+    try:
+        return int(body.get("new_pos") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _log_since(task_id: int, pos: int) -> str:
+    status, body = _request("GET", f"/api/logs?from_pos={pos}&task_id={task_id}", timeout=30)
+    if status < 400 and isinstance(body, dict):
+        content = str(body.get("new_content") or "")
+        if content:
+            return content
+    # 日志被截断/重建（pos 超出文件大小）时退回尾部
+    status, body = _request("GET", f"/api/logs/tail?task_id={task_id}&limit_lines=200", timeout=30)
+    if status < 400 and isinstance(body, dict):
+        return str(body.get("content") or "")
+    return ""
+
+
+def _classify_log(text: str) -> tuple[str, str]:
+    """把一次抓取日志归类为 (verdict, 证据行)。"""
+    def hit(markers: tuple[str, ...]) -> str:
+        for line in text.splitlines():
+            if any(m in line for m in markers):
+                return line.strip()[:200]
+        return ""
+
+    for kind, markers in (
+        ("login_expired", LOGIN_MARKERS),
+        ("risk_control", RISK_MARKERS),
+        ("state_missing", STATE_MISSING_MARKERS),
+        ("empty_result", EMPTY_RESULT_MARKERS),
+    ):
+        line = hit(markers)
+        if line:
+            return kind, line
+    line = hit(GENERIC_ERROR_MARKERS)
+    if line:
+        return "error", line
+    line = hit(AI_MARKERS)
+    if line:
+        return "ai_broken", line
+    line = hit(SUCCESS_MARKERS)
+    if line:
+        return "ok", line
+    return "unknown", ""
+
+
+VERDICT_TEXT = {
+    "ok": "✅ 抓取正常，登录态有效",
+    "login_expired": "❌ 闲鱼登录态已失效 —— 去监控服务 Web UI 重新扫码/导入登录态 JSON",
+    "risk_control": "⚠️ 触发闲鱼风控/验证弹窗 —— 先停一段时间再试，并检查登录态",
+    "state_missing": "❌ 找不到登录状态文件 —— 去 Web UI 导入登录态",
+    "empty_result": "⚠️ 抓不到商品（resultList 缺失）—— 多为登录态失效或风控，见 SKILL.md 排查顺序",
+    "ai_broken": "⚠️ 抓取正常但 AI 判定失效 —— 见 SKILL.md「AI客户端未初始化」条目",
+    "error": "⚠️ 抓取报错 —— 见下方证据行与服务日志",
+    "unknown": "❓ 未识别到明确结论 —— 手动看 /api/logs?task_id=",
+}
+
+
+def cmd_check(args: argparse.Namespace) -> None:
+    """主动探测：真实触发一次抓取，用本次日志判断登录态是否失效。"""
+    tasks = _ok(*_request("GET", "/api/tasks"), action="获取任务列表")
+    if args.task_id is not None:
+        targets = [t for t in tasks if t["id"] == args.task_id]
+        if not targets:
+            raise SystemExit(f"[xianyu-monitor] 找不到 task_id={args.task_id}")
+    elif args.task_name:
+        targets = [t for t in tasks if t["task_name"] == args.task_name]
+        if not targets:
+            raise SystemExit(f"[xianyu-monitor] 找不到任务名 {args.task_name!r}")
+    else:
+        targets = [t for t in tasks if t.get("enabled")]
+    if not targets:
+        raise SystemExit("[xianyu-monitor] 没有可探测的任务")
+
+    if args.passive:
+        warns = _health_warnings(targets)
+        if args.json:
+            print(json.dumps({"mode": "passive", "warnings": warns}, ensure_ascii=False, indent=1))
+        elif warns:
+            _print_warnings(warns, action="被动检查")
+        else:
+            print("[xianyu-monitor] 被动检查：未发现登录态/抓取异常。", file=sys.stderr)
+        return
+
+    results = []
+    for t in targets:
+        tid, tname = t["id"], t["task_name"]
+        if t.get("is_running"):
+            print(f"[xianyu-monitor] 「{tname}」正在运行，跳过触发。", file=sys.stderr)
+            results.append({"task_id": tid, "task_name": tname, "verdict": "skipped_running",
+                            "detail": "任务已在运行，未重复触发"})
+            continue
+        if not t.get("enabled"):
+            print(f"[xianyu-monitor] 「{tname}」已停用，跳过。", file=sys.stderr)
+            results.append({"task_id": tid, "task_name": tname, "verdict": "skipped_disabled",
+                            "detail": "任务已停用"})
+            continue
+        before = (_dashboard_map().get(tid) or {})
+        pos = _log_pos(tid)
+        status, body = _request("POST", f"/api/tasks/start/{tid}", timeout=30)
+        if status >= 400:
+            results.append({"task_id": tid, "task_name": tname, "verdict": "start_failed",
+                            "detail": f"HTTP {status}: {json.dumps(body, ensure_ascii=False)[:200]}"})
+            continue
+        print(f"[xianyu-monitor] 已触发「{tname}」(task_id={tid})，等待抓取结束"
+              f"（最长 {args.timeout}s）…", file=sys.stderr)
+        deadline = datetime.now(CST) + timedelta(seconds=args.timeout)
+        while datetime.now(CST) < deadline:
+            time.sleep(args.poll)
+            cur = next((x for x in _ok(*_request("GET", "/api/tasks"), action="轮询任务状态")
+                        if x["id"] == tid), None)
+            if cur and not cur.get("is_running"):
+                break
+        else:
+            results.append({"task_id": tid, "task_name": tname, "verdict": "timeout",
+                            "detail": f"{args.timeout}s 内未结束，任务可能仍在跑；"
+                                      f"稍后用 /api/logs?task_id={tid} 看结果"})
+            continue
+        text = _log_since(tid, pos)
+        verdict, evidence = _classify_log(text)
+        after = (_dashboard_map().get(tid) or {})
+        results.append({
+            "task_id": tid, "task_name": tname, "verdict": verdict,
+            "detail": VERDICT_TEXT.get(verdict, verdict), "evidence": evidence,
+            "items_before": before.get("total_items"), "items_after": after.get("total_items"),
+            "latest_crawl_time": after.get("latest_crawl_time"),
+        })
+
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=1))
+    else:
+        for r in results:
+            head = VERDICT_TEXT.get(r["verdict"], r["verdict"])
+            print(f"\n=== {r['task_name']} (task_id={r['task_id']}) ===")
+            print(f"结论：{head}")
+            if r.get("evidence"):
+                print(f"证据：{r['evidence']}")
+            if r.get("items_before") is not None or r.get("items_after") is not None:
+                print(f"商品数：{r.get('items_before', '-')} → {r.get('items_after', '-')}"
+                      f"｜最近抓取：{r.get('latest_crawl_time') or '-'}")
+            if r["verdict"] not in VERDICT_TEXT:
+                print(f"详情：{r.get('detail', '')}")
+    bad = [r for r in results if r["verdict"] not in ("ok", "skipped_running", "skipped_disabled")]
+    if bad:
+        raise SystemExit(f"[xianyu-monitor] {len(bad)}/{len(results)} 个任务异常，详见上方结论。")
 
 
 # ---------------------------------------------------------------- report / publish
@@ -372,6 +718,9 @@ def cmd_report(args: argparse.Namespace) -> None:
     out.write_text(md, "utf-8")
     print(f"[xianyu-monitor] 汇总 {len(all_rows)} 条增量，展示前 {min(len(all_rows), args.top) if not args.full else len(all_rows)} 条 → {out}",
           file=sys.stderr)
+    # 增量为空时最可疑的就是登录态掉了——先查再报，避免"没货"掩盖"没抓"
+    tasks = _ok(*_request("GET", "/api/tasks"), action="获取任务列表")
+    _print_warnings(_health_warnings([t for t in tasks if t.get("enabled")]), action="report")
     if args.update_watermark and newest and not args.full:
         for tname in {r["task"] for r in all_rows}:
             _save_watermark(tname, newest)
@@ -597,6 +946,7 @@ def cmd_digest(args: argparse.Namespace) -> None:
     tasks = _ok(*_request("GET", "/api/tasks"), action="获取任务列表")
     rows = _collect_wishlist_rows(args.top)
     md = _render_digest(tasks, rows, args.top)
+    _print_warnings(_health_warnings(tasks), action="digest")
     out = _state_dir() / f"digest-{datetime.now(CST):%Y%m%d-%H%M%S}.md"
     out.write_text(md, "utf-8")
     if args.print:
@@ -697,6 +1047,15 @@ def main() -> None:
             c.add_argument("--insecure", action="store_true")
             c.add_argument("--update-watermark", action="store_true", help="发布确认后推进水位线")
         c.set_defaults(func=fn)
+
+    k = sub.add_parser("check", help="闲鱼登录态健康检查：--passive 纯本地启发式；默认真实触发一次抓取")
+    k.add_argument("--task-id", type=int)
+    k.add_argument("--task-name")
+    k.add_argument("--passive", action="store_true", help="不触发抓取，只按熔断状态/抓取停滞判断")
+    k.add_argument("--timeout", type=int, default=420, help="等待单次抓取结束的最长秒数（默认 420）")
+    k.add_argument("--poll", type=float, default=10.0, help="轮询运行状态的间隔秒数（默认 10）")
+    k.add_argument("--json", action="store_true")
+    k.set_defaults(func=cmd_check)
 
     args = p.parse_args()
     args.func(args)
