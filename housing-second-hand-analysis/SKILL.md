@@ -2,7 +2,7 @@
 name: housing-second-hand-analysis
 description: 获取 personal-web「滨江二手房全览」页面的全部数据并生成市场分析报告。Use when the user asks about 滨江/杭州二手房行情、小区房价对比、租售比、街道环比、区域价格走势，or wants a housing market analysis based on their own housing-map collected data; also when asked to extract or analyze 二手房全览 data via the housing-map API. 只要用户问到滨江二手房、具体小区（如玲珑府、彩虹城、东方郡）的价格/租金/成交、或「滨江房价怎么样/哪个小区值得买/现在是不是抄底时机」这类问题，即使没有明确说「分析」或「报告」，也应该触发本 skill。不适用于新房、法拍、非滨江区域或公开行情网站数据。
 metadata:
-  version: 1.1.0
+  version: 1.2.0
 ---
 
 # 滨江二手房全览分析
@@ -28,10 +28,19 @@ python3 scripts/fetch_overview.py --summary
 | | `price_trend[]` | 该小区历史月度均价序列（每小区不同，几十个月不等） |
 | | `deal_count` `counts_captured_at` | 近30日签约套数（滚动窗口，非自然月），0 与缺失不同 |
 | | `rent_to_sale_ratio` `rent_sample_count` `rent_captured_at` `rent_stale` | 月租售比 = 成交单价 ÷ 整租月租中位数；`rent_stale=true` 时租金样本超 30 天，数值仅供参考 |
+| 派生 | 年租金回报率 = 12 ÷ rent_to_sale_ratio × 100%（页面已展示，毛口径未扣物业费/空置/税费） |
 | `streets[]` 4 张卡 | `current`/`previous` 双月对照（avg_price/community_count/deal_count/captured_date）+ `mom_percent` | 街道均价为当月有价小区等权平均；环比只对比两月都有价的小区（固定样本） |
 | `region_trend[]` | 按月全区域等权均价 + 参与小区数 | 60 个月历史；早期月份参与少，波动大 |
 | `street_trends[]` | 四街道各自月度均价序列 | 33~48 个月 |
 | `latest_signings` | `total` `captured_date` | 区域近30日签约之和，截面值非自然月成交 |
+| `street_trends[]` | 四街道各自月度均价序列 | 33~48 个月 |
+
+## 数据更新节奏（2026-12-04 起）
+
+housing-map 后端内置调度器自动采集，无需手动触发：
+- **每周二 05:30**（Asia/Shanghai）全量刷新全部已收录小区（mode=all，约 6~8 分钟）
+- **每周五 05:30** 补齐缺价小区（mode=missing，只刷缺当前价格者）
+- 数据新鲜度：周二早晨的数据覆盖到上周；周五补漏缩短「新成交价可见」滞后。报告里如遇「当月参与小区很少」属正常（月中数据未出全）
 
 ## 分析流程
 
@@ -46,6 +55,16 @@ python3 scripts/fetch_overview.py --summary
    - **小区榜单**：涨幅/跌幅前列（只用紧邻月口径的项）、高/低租售比（过期租金项已被脚本剔除，如需展示须标注「（旧）」）、近30日签约活跃度。
 7. 输出 Markdown 报告，结构：`# 滨江二手房分析（YYYY-MM）` → 数据健康 → 核心结论（3-5 条，每条带数字）→ 详细维度 → 口径附注。所有数字注明月份；过期租金标注「（旧）」。
 8. 结论措辞：这是收录小区的等权平均参考，不是官方全量网签均价；签约套数是 30 天滚动窗口截面。不要把月度均价差异解读为官方涨跌幅。
+
+## RSS 推送（可选）
+
+报告完成后可推送到 rss-relay 的 `housing` 频道（NAS 内网 hermes 容器 / 宿主机均可）：
+
+```bash
+python3 scripts/push_rss.py --report /tmp/housing-report.md
+```
+
+幂等：dedupe-key 按日期，同一天重跑返回 duplicate 不会重复发。依赖 `~/.hermes/skills/rss-relay-publish` 公共推送器。
 
 ## 报告口径附注模板
 

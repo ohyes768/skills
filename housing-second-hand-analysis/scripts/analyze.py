@@ -51,7 +51,10 @@ def main() -> None:
             print(f"- 近30日签约: {fmt(r.get('deal_count'), ' 套')}")
             ratio = r.get("rent_to_sale_ratio")
             rent_note = "（旧）" if r.get("rent_stale") else ""
-            print(f"- 月租售比: {ratio:.2f}{rent_note}（样本 {r.get('rent_sample_count') or 0}）" if ratio else "- 月租售比: —")
+            if ratio:
+                print(f"- 月租售比: {ratio:.2f}{rent_note}（样本 {r.get('rent_sample_count') or 0}）→ 年租金回报率 {12 / ratio * 100:.2f}%")
+            else:
+                print("- 月租售比: —")
             trend = r.get("price_trend") or []
             if trend:
                 tail = trend[-12:]
@@ -111,12 +114,16 @@ def main() -> None:
     valid = [r for r in rows if r.get("rent_to_sale_ratio") and not r.get("rent_stale")]
     by_ratio = sorted(valid, key=lambda r: r["rent_to_sale_ratio"])
     print(f"\n## 租售比（剔除过期租金后 {len(valid)} 个）")
-    print("### 最低 5（房价相对租金便宜）")
+    print("### 最低 5（房价相对租金便宜 → 年租金回报率高）")
     for r in by_ratio[:5]:
-        print(f"- {r['community_name']}（{r.get('street')}）: {r['rent_to_sale_ratio']:.2f}（{r.get('rent_sample_count')} 样本）")
-    print("### 最高 5（房价相对租金贵）")
+        print(f"- {r['community_name']}（{r.get('street')}）: {r['rent_to_sale_ratio']:.2f}（{r.get('rent_sample_count')} 样本）→ 年回报 {12 / r['rent_to_sale_ratio'] * 100:.2f}%")
+    print("### 最高 5（房价相对租金贵 → 年租金回报率低）")
     for r in by_ratio[-5:][::-1]:
-        print(f"- {r['community_name']}（{r.get('street')}）: {r['rent_to_sale_ratio']:.2f}（{r.get('rent_sample_count')} 样本）")
+        print(f"- {r['community_name']}（{r.get('street')}）: {r['rent_to_sale_ratio']:.2f}（{r.get('rent_sample_count')} 样本）→ 年回报 {12 / r['rent_to_sale_ratio'] * 100:.2f}%")
+    if valid:
+        yields = sorted(12 / r["rent_to_sale_ratio"] * 100 for r in valid)
+        print(f"### 年租金回报率分布（= 12 ÷ 月租售比, 毛口径未扣物业费/空置/税费）")
+        print(f"- 中位数 {yields[len(yields)//2]:.2f}%；区间 {yields[0]:.2f}% ~ {yields[-1]:.2f}%")
 
     # ---- 签约活跃 ----
     act = sorted([r for r in rows if r.get("deal_count")], key=lambda r: -r["deal_count"])[:5]
