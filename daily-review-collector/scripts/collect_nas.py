@@ -102,18 +102,31 @@ def extract_text(data: dict) -> str:
     return ""
 
 
-def parse_session_file(path: Path, since_date: str) -> dict | None:
-    """流式解析 session.v4.jsonl.zstd → 一条 session 记录；近 N 天外或损坏返回 None。"""
+def parse_session_file(path: Path, since_date: str) -> list[dict]:
+    """流式解析 session.v4.jsonl.zstd → 按活跃日（UTC）拆分的多条 session 记录。
+
+    一个会话跨多天活跃时，每天输出一条（external_id 带 `:<UTC日期>` 后缀，
+    服务端幂等去重仍兼容）；统计口径（用户要点/工具/输出量）按天归桶。
+    早于 since_date 的活跃日丢弃；无时间戳时回退 mtime 单条。
+    损坏或窗口内无活跃日返回 []。
+    """
     bucket = path.parent.parent.name
     session_id = path.parent.name
 
+    class _Day:
+        __slots__ = ("started_ms", "ended_ms", "user_points", "tool_names", "assistant_chars", "assistant_events")
+
+        def __init__(self):
+            self.started_ms = ""
+            self.ended_ms = ""
+            self.user_points: list[str] = []
+            self.tool_names: list[str] = []
+            self.assistant_chars = 0
+            self.assistant_events = 0
+
+    days: dict[str, _Day] = {}
+    session_created_ms = ""
     title = ""
-    started_ms = ""
-    ended_ms = ""
-    user_points: list[str] = []
-    tool_names: list[str] = []
-    assistant_chars = 0
-    assistant_events = 0
 
     try:
         with open(path, "rb") as raw:
@@ -131,72 +144,94 @@ def parse_session_file(path: Path, since_date: str) -> dict | None:
                         continue
                     et = str(obj.get("type") or "")
                     t = obj.get("time")
-                    if isinstance(t, str) and t:
-                        if not started_ms:
-                            started_ms = t
-                        ended_ms = t
+                    if et == "session":
+                        created = obj.get("createdAt", "")
+                        if created and not session_created_ms:
+                            session_created_ms = str(created)
+                    if not (isinstance(t, str) and t):
+                        if et != "session":
+                            continue  # 无时间戳的杂项事件：不归日
+                        t = session_created_ms
+                    day_key = str(ms_to_iso(t) or "")[:10]
+                    if not day_key:
+                        continue
+                    day = days.setdefault(day_key, _Day())
+                    if not day.started_ms:
+                        day.started_ms = str(t)
+                    day.ended_ms = str(t)
                     data = obj.get("data")
                     data = data if isinstance(data, dict) else {}
 
-                    if et == "session":
-                        if not started_ms:
-                            started_ms = obj.get("createdAt", "")
-                        if isinstance(data, dict) and data.get("cwd"):
-                            pass
-                    elif et == "session/title":
-                        title = str(data.get("title") or "")[:120]
+                    if et == "session/title":
+                        if not title:
+                            title = str(data.get("title") or "")[:120]
                     elif et == "user/message":
                         body = extract_text(data).strip()
                         body = _sanitize(body)
-                        if body and len(user_points) < MAX_POINTS:
-                            user_points.append(body[:POINT_MAX_CHARS])
+                        if body and len(day.user_points) < MAX_POINTS:
+                            day.user_points.append(body[:POINT_MAX_CHARS])
                     elif et == "assistant/message":
-                        assistant_chars += len(extract_text(data))
-                        assistant_events += 1
+                        day.assistant_chars += len(extract_text(data))
+                        day.assistant_events += 1
                     elif et == "tool/call":
-                        name = str(data.get("name") or "unknown")
-                        tool_names.append(name)
+                        day.tool_names.append(str(data.get("name") or "unknown"))
     except (OSError, zstandard.ZstdError, ValueError):
-        return None
+        return []
 
-    started_at = ms_to_iso(started_ms) or ""
-    if started_at and iso_to_date(started_at) < since_date:
-        return None  # 早于回填窗口
-    if not started_at:
-        started_at = ended_at = datetime.fromtimestamp(
-            path.stat().st_mtime, tz=timezone.utc
-        ).strftime("%Y-%m-%dT%H:%M:%SZ")
-    else:
-        ended_at = ms_to_iso(ended_ms) or started_at
+    # 无任何带时间事件：回退 mtime 单条
+    if not days:
+        mt = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        days[mt[:10]] = None  # 占位，下面统一处理
 
-    # 结构化摘要：用户诉求要点 + 活动归纳，不含原文
-    tool_counts: dict[str, int] = {}
-    for n in tool_names:
-        tool_counts[n] = tool_counts.get(n, 0) + 1
-    top_tools = ", ".join(f"{k}x{v}" for k, v in sorted(tool_counts.items(), key=lambda x: -x[1])[:5])
-    points = [f"- {p}" for p in user_points] or ["-（会话内无用户消息要点）"]
-    summary_text = "\n".join(
-        [f"做了什么要点（来自用户消息，共 {len(user_points)} 条）：", *points,
-         f"assistant 输出 {assistant_events} 次约 {assistant_chars} 字；tool 调用 {len(tool_names)} 次（{top_tools or '无'}）。"]
-    )
-    return {
-        "machine": "nas",
-        "kind": "session",
-        "project": bucket_to_project(bucket),
-        "external_id": session_id,
-        "session_id": session_id,
-        "title": title or f"会话 {session_id[:8]}",
-        "summary_text": summary_text,
-        "started_at": started_at,
-        "ended_at": ended_at,
-        "payload": {
-            "bucket": bucket,
-            "tool_counts": tool_counts,
-            "assistant_chars": assistant_chars,
-            "user_point_count": len(user_points),
-        },
-        "ingested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
+    records: list[dict] = []
+    for day_key in sorted(days):
+        if day_key < since_date:
+            continue  # 早于回填窗口的活跃日
+        day = days.get(day_key)
+        if day is None:
+            started_at = ended_at = datetime.fromtimestamp(
+                path.stat().st_mtime, tz=timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            user_points: list[str] = []
+            tool_counts: dict[str, int] = {}
+            assistant_chars = assistant_events = 0
+        else:
+            started_at = ms_to_iso(day.started_ms) or ""
+            ended_at = ms_to_iso(day.ended_ms) or started_at
+            user_points = day.user_points
+            assistant_chars = day.assistant_chars
+            assistant_events = day.assistant_events
+            tool_counts: dict[str, int] = {}
+            for n in day.tool_names:
+                tool_counts[n] = tool_counts.get(n, 0) + 1
+        if not title:
+            title = f"会话 {session_id[:8]}"
+        top_tools = ", ".join(f"{k}x{v}" for k, v in sorted(tool_counts.items(), key=lambda x: -x[1])[:5])
+        points = [f"- {p}" for p in user_points] or ["-（会话内无用户消息要点）"]
+        summary_text = "\n".join(
+            [f"做了什么要点（来自用户消息，共 {len(user_points)} 条）：", *points,
+             f"assistant 输出 {assistant_events} 次约 {assistant_chars} 字；tool 调用 {sum(tool_counts.values())} 次（{top_tools or '无'}）。"]
+        )
+        records.append({
+            "machine": "nas",
+            "kind": "session",
+            "project": bucket_to_project(bucket),
+            "external_id": f"{session_id}:{day_key}",
+            "session_id": session_id,
+            "title": title,
+            "summary_text": summary_text,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "payload": {
+                "bucket": bucket,
+                "tool_counts": tool_counts,
+                "assistant_chars": assistant_chars,
+                "user_point_count": len(user_points),
+                "active_date": day_key,
+            },
+            "ingested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+    return records
 
 
 def parse_ledger(path: Path) -> dict | None:
@@ -298,11 +333,9 @@ def collect(args) -> dict:
                 mtime_date = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
                 if mtime_date < since_date:
                     continue  # mtime 预过滤，避免逐个解压旧文件
-                rec = parse_session_file(f, since_date)
-                if rec is not None:
-                    records.append(rec)
-                else:
-                    errors.append(f"session skipped (corrupt or out-of-window): {f.relative_to(dsh)}")
+                recs = parse_session_file(f, since_date)
+                if recs:
+                    records.extend(recs)
             except OSError as e:
                 errors.append(f"session stat failed: {f.relative_to(dsh)}: {e}")
     else:
@@ -362,7 +395,7 @@ def main() -> int:
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--dsh-dir", default=os.path.expanduser("~/.dsh"))
     ap.add_argument("--repos", default=os.path.expanduser("~/personal-web"))
-    ap.add_argument("--api-base", default="http://127.0.0.1:8103")
+    ap.add_argument("--api-base", default="https://web.duomi77.cn:9443")
     ap.add_argument("--token", default=os.environ.get("DAILY_REVIEW_INGEST_TOKEN", ""))
     ap.add_argument("--output", default="")
     ap.add_argument("--dry-run", action="store_true", help="只解析不上送")

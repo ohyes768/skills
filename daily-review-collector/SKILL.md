@@ -22,7 +22,7 @@ python3 ~/.skills/daily-review-collector/scripts/collect_nas.py --days 7
 | `--days` | `7` | 回填最近 N 天（按会话起始时间 / commit 时间过滤） |
 | `--dsh-dir` | `~/.dsh` | DSH 数据根目录（只读） |
 | `--repos` | `~/personal-web` | 逗号分隔的 git 仓库路径，逐个只读 `git log --since` 采 commit |
-| `--api-base` | `http://127.0.0.1:8103` | daily-review 后端地址 |
+| `--api-base` | `https://web.duomi77.cn:9443` | daily-review 后端地址 |
 | `--token` | env `DAILY_REVIEW_INGEST_TOKEN` | ingest 鉴权 token（X-Ingest-Token） |
 | `--output` | 打印 | 汇总 JSON 输出路径；不传则打印到 stdout |
 
