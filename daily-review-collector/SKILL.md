@@ -5,6 +5,8 @@ description: 采集 NAS 本机 DSH 会话/task board/git commit 为结构化记�
 
 # daily-review-collector：NAS 本机 DSH 采集上送
 
+> **生产调度已迁移（2026-12-04）**：task-web 日常采集现由 `daily-review-collect` 任务执行——stock-info 镜像跑 `stock-info-dingding/daily_review_collect.py --days 3`（每 4 小时，替代原后端自采 `daily-review-sync`）。**本 skill 保留作为手动回填/调试工具**，口径与生产脚本一致（按活跃日拆分）。
+
 把 `~/.dsh`（本机即 NAS）的会话、task board ledger、各仓库 git commit 解析为**结构化摘要记录**，批量 POST 到 daily-review 后端 `/api/review/ingest/records`，按 `UNIQUE(machine,kind,external_id)` 幂等，可重复执行。
 
 ## 执行
