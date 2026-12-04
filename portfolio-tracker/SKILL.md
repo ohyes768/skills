@@ -114,6 +114,15 @@ SELL 的赎回事件（`sold`，格式 `code|redeem_date`）和每只净值同�
 `GHOSTFOLIO_URL=http://ghostfolio:3333` 覆盖（任务容器与 Ghostfolio 容器同在
 nginx_nginx-bridge 网络），宿主侧保持默认 127.0.0.1:3333。
 
+**在哪跑，决定用哪个 URL（2026-12-03 实测）**：
+- 宿主机 Hermes 会话（gateway 跑在宿主）：`ghostfolio` 域名解析不了
+  （socket.gaierror Errno -3），用默认 `http://127.0.0.1:3333`（宿主端口已映射）。
+- docker 网络内的容器：`http://ghostfolio:3333`。宿主机上想走容器网络就跑
+  `docker run --rm --network nginx_nginx-bridge -e GHOSTFOLIO_URL=http://ghostfolio:3333 \
+   -v /home/ohyes768/skills/portfolio-tracker/scripts:/app -w /app python:3.11-slim \
+   python sync_ghostfolio.py --navs-only`——注意 scripts/data/.env 里写的是
+  `http://127.0.0.1:3333`，容器内必须显式覆盖，否则连到自己会 Connection refused。
+
 实测约束（2026-11-30，Ghostfolio latest）：
 - MANUAL 资产 symbol 必须以 `GF_` 开头；导入后后端会把它替换为内部 UUID，
   脚本通过 portfolio holdings 的 assetProfile 反查"理财 <代码>"→真实 symbol 来 upsert 净值。
