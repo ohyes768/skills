@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""国家地理每日精选：抓取 + 翻译 + 落盘（task-web/skill 版）。
+"""国家地理每日精选：抓取 + 落盘（task-web/skill 版）。
 
 来源：stock-info-dingding/natgeo/natgeo_push.py（2026-11-07 迁入 skill）。
-2026-12-07 统一推送改造：脚本**不再自带钉钉推送**，只负责抓取、（可选）
-DeepSeek 翻译、落盘两份文件：
+2026-12-07 统一推送改造：脚本**不再自带钉钉推送**，只负责抓取并落盘两份文件：
   - data/natgeo_photo_YYYYMMDD.json  结构化数据
   - data/natgeo_msg_YYYYMMDD.md      钉钉 markdown 消息正文（sidecar）
-推送由 task-web 的内置 deliver（channel=natgeo，经 notify.py + 公共
+翻译也不再走脚本内 DeepSeek（DEEPSEEK_API_KEY 退役）：调用方模型（Hermes /
+52 pi）用 --translated "<中文描述>" 传入，或不传参后由模型自行编辑 sidecar
+补译文。推送由 task-web 的内置 deliver（channel=natgeo，经 notify.py + 公共
 dingtalk-push CLI）在 run 成功后统一投递；52 兜底路径上 sidecar 落在
 52 本地，task-web 侧读不到时自动回退 final_response。回执去重与
 「unknown 不盲重」语义由公共 dingtalk-push CLI 负责。
@@ -25,14 +26,14 @@ from typing import Optional
 
 import requests
 
-DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
-DEEPSEEK_MODEL = "deepseek-chat"
 PAGE_URL = "https://www.nationalgeographic.com/photo-of-the-day/"
 DINGTALK_KEYWORD = "国家地理"
 
 
 def load_skill_env() -> None:
-    """加载 skill 目录 .env（不覆盖已有环境变量）；webhook 等机密只进 .env/调度环境，不进代码。"""
+    """加载 skill 目录 .env（不覆盖已有环境变量）。翻译已上收调用方模型
+    （Hermes / 52 pi），脚本不再消费 DEEPSEEK_API_KEY；保留加载能力供未来
+    脚本级配置使用。"""
     env_file = Path(__file__).resolve().parent.parent / ".env"
     if not env_file.is_file():
         return
@@ -42,33 +43,6 @@ def load_skill_env() -> None:
             continue
         name, _, value = line.partition("=")
         os.environ.setdefault(name.strip(), value.strip().strip('"').strip("'"))
-
-
-def translate_to_chinese(text: str, api_key: Optional[str] = None) -> Optional[str]:
-    """DeepSeek 翻译；无 key 返回 None（Hermes 会话内可由模型自行翻译）。"""
-    key = api_key or os.environ.get("DEEPSEEK_API_KEY")
-    if not key:
-        print("警告: 未设置 DEEPSEEK_API_KEY，跳过脚本内翻译")
-        return None
-    payload = {
-        "model": DEEPSEEK_MODEL,
-        "messages": [
-            {"role": "system", "content": "你是专业翻译，把英文摄影说明译成优美的中文，保留原文的意境。"},
-            {"role": "user", "content": text},
-        ],
-        "temperature": 0.3,
-    }
-    try:
-        resp = requests.post(
-            DEEPSEEK_API_URL,
-            headers={"Authorization": f"Bearer {key}"},
-            json=payload, timeout=30,
-        )
-        resp.raise_for_status()
-        return str(resp.json()["choices"][0]["message"]["content"]).strip()
-    except Exception as e:
-        print(f"警告: DeepSeek 翻译失败: {e}")
-        return None
 
 
 @dataclass
@@ -216,6 +190,14 @@ def build_dingtalk_markdown(photo: PhotoItem) -> str:
 
 def main() -> int:
     load_skill_env()
+    # 可选：调用方（Hermes / 52 pi）把翻译好的中文描述作为 --translated 传入，
+    # 会写进 JSON 与推送 sidecar；不传则 sidecar 用英文原描述，由调用方模型
+    # 自行编辑 sidecar 补译文。
+    translated: Optional[str] = None
+    if "--translated" in sys.argv:
+        i = sys.argv.index("--translated")
+        if i + 1 < len(sys.argv):
+            translated = sys.argv[i + 1].strip() or None
     print(">>> 国家地理每日精选")
     data_dir = Path(__file__).resolve().parent.parent / "data"
     today = datetime.now().strftime('%Y%m%d')
@@ -229,13 +211,14 @@ def main() -> int:
             print(">>> 提取数据失败：当日照片 OG 标签缺失")
             return 2
         print(f">>> 标题: {photo.title} | 摄影师: {photo.photographer}")
-        photo.translated_description = translate_to_chinese(photo.description)
+        photo.translated_description = translated
         data_dir.mkdir(parents=True, exist_ok=True)
         output_file.write_text(json.dumps(asdict(photo), ensure_ascii=False, indent=2), encoding="utf-8")
         # 推送正文 sidecar：task-web deliver（channel=natgeo）读这份文件投递
         message_file.write_text(build_dingtalk_markdown(photo), encoding="utf-8")
         print(f">>> 数据已保存: {output_file}")
-        print(f">>> 推送正文已保存: {message_file}")
+        print(f">>> 推送正文已保存: {message_file}"
+              + ("" if translated else "（描述暂为英文，请由调用方模型翻译后编辑此文件）"))
         print(">>> 完成!（钉钉推送由 task-web deliver 统一投递）")
         return 0
     except Exception as e:
