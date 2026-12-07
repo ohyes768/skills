@@ -3,6 +3,18 @@ name: monetary-policy-skill
 description: Use when analyzing the People''s Bank of China monetary-policy stance, MLF liquidity operations, or LPR financing costs.
 ---
 
+## 无人值守一键执行（cron / task-web fallback / agent 非交互）
+
+装有本仓库的机器（如 10.50.1.52）上，无人值守场景**直接用统一入口，不要自行研读脚本拼命令**：
+
+```bash
+cd /data/skills/finance-macro && bash scripts/cron_run_skill.sh monetary-policy-skill
+```
+
+- 抓取数据 → 构建 macro_signal.json → 推送线上 macro 后端，一步完成
+- 日志在 logs/cron/monetary-policy-skill_<时间戳>.log；退出码非 0 即失败
+- 下文的 run_all.py 等命令仅用于交互式分析（查数据、评分解释）
+
 # 货币政策分析 Skill
 
 本 skill 依据 MLF 净投放和 LPR 判断中国货币政策的松紧。

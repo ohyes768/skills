@@ -4,6 +4,18 @@ description: 实体经济强弱判断 Skill。当用户询问"当前经济强弱
 version: 0.3.0
 ---
 
+## 无人值守一键执行（cron / task-web fallback / agent 非交互）
+
+装有本仓库的机器（如 10.50.1.52）上，无人值守场景**直接用统一入口，不要自行研读脚本拼命令**：
+
+```bash
+cd /data/skills/finance-macro && bash scripts/cron_run_skill.sh entity-economy-skill
+```
+
+- 抓取数据 → 构建 macro_signal.json → 推送线上 macro 后端，一步完成
+- 日志在 logs/cron/entity-economy-skill_<时间戳>.log；退出码非 0 即失败
+- 下文的 run_all.py 等命令仅用于交互式分析（查数据、评分解释）
+
 # 实体经济强弱判断 Skill
 
 ## 触发条件

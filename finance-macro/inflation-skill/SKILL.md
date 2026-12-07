@@ -3,6 +3,18 @@ name: inflation-skill
 description: 当用户询问"本月通胀情况"、"CPI/PPI多少"、"物价水平"、"通货膨胀"、"通胀走势"、"PPI对周期股影响"、对比分析多个时期的通胀数据、或要求分析通胀数据时触发。本skill自动抓取CPI、PPI、核心CPI数据，给出综合评分和结论。适用于宏观研究、经济分析、周期股研究等场景。
 ---
 
+## 无人值守一键执行（cron / task-web fallback / agent 非交互）
+
+装有本仓库的机器（如 10.50.1.52）上，无人值守场景**直接用统一入口，不要自行研读脚本拼命令**：
+
+```bash
+cd /data/skills/finance-macro && bash scripts/cron_run_skill.sh inflation-skill
+```
+
+- 抓取数据 → 构建 macro_signal.json → 推送线上 macro 后端，一步完成
+- 日志在 logs/cron/inflation-skill_<时间戳>.log；退出码非 0 即失败
+- 下文的 run_all.py 等命令仅用于交互式分析（查数据、评分解释）
+
 # 通胀分析 Skill
 
 ## 数据指标
