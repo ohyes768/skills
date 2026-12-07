@@ -1,6 +1,6 @@
 ---
 name: gold-price-brief
-description: 黄金走势每日研判播报 skill。每日取国内金价/伦敦金/SPDR 持仓/美联储利率预期/RSI 实时数据，生成走势研判并推送钉钉。由 task-web 定时触发；数据获取失败时明确失败不推送。不适用于实盘下单或杠杆交易建议。
+description: 黄金走势每日研判播报 skill。每日取国内金价/伦敦金/SPDR 持仓/美联储利率预期/RSI 实时数据，生成走势研判（钉钉推送由 task-web deliver 统一投递）。由 task-web 定时触发；数据获取失败时明确失败不推送。不适用于实盘下单或杠杆交易建议。
 ---
 
 # 黄金走势研判播报
@@ -9,7 +9,7 @@ description: 黄金走势每日研判播报 skill。每日取国内金价/伦敦
 
 > 运行环境：python3 + pandas + numpy + requests + openpyxl（均为预装依赖）。`openpyxl` 是 pandas 读写 SSGA 的 `.xlsx` 净值/持仓文件的引擎，缺失时取数直接失败，不要在运行时临时安装。
 
-Canonical source：本包。迁移自 `stock-info-dingding/gold_price_push.py`（2026-11-07）；旧入口在调度切换完成前保留兼容，两处不得各自独立演进。
+Canonical source：本包。
 
 ## 流程
 
@@ -30,29 +30,28 @@ python3 <skill-dir>/scripts/gold_price_push.py fetch > /tmp/gold-data-$(date +%Y
 
 3. **落盘**：研判 Markdown 写入 `/tmp/gold-analysis-<同批次时间戳>.md`。
 
-4. **推送**（真实外发，PUSH_MODE=1 才发送）：
+4. **组装消息 sidecar**（**不推送**；2026-12-07 起推送由 task-web deliver 统一投递）：
 
 ```bash
-PUSH_MODE=1 python3 <skill-dir>/scripts/gold_price_push.py push <数据JSON路径> <研判md路径>
+python3 <skill-dir>/scripts/gold_price_push.py compose <数据JSON路径> <研判md路径>
 ```
 
-检查退出码与 stdout（"推送成功!"）；失败时如实报告 stderr，不得重试超过一次，不得声称已送达。不带 `PUSH_MODE=1` 时为测试模式：只打印将发送的 Markdown，不发起任何网络发送。
+检查退出码 0 且 stderr 出现「推送正文已保存」；sidecar 固定写在 `<skill>/data/gold_msg_YYYYMMDD.md`，task-web deliver 的 `payload_from_path` 读它投递钉钉。脚本没有推送环节，不要尝试自行发送或重试推送；推送结果看 task-web run 记录的 `delivery_status`。
 
 ## 配置
 
-webhook 是群机器人唯一凭据，只放 `.env`（已被 gitignore 排除）或调度环境变量，不进代码与日志。参见 [.env.example](.env.example)：
+`<skill>/.env` 只放取数相关变量（已被 gitignore 排除）：
 
 | 变量 | 说明 |
 |---|---|
-| `GOLD_DINGTALK_WEBHOOK` | 群机器人 Webhook 完整地址（含 access_token），缺失时推送失败 |
+| `ALI_API_CODE` | 阿里云行情 API code |
 | `GOLD_FED_CACHE_PATH` | 金十利率预期缓存位置，默认 `<skill>/data/gold_fed_expectations.json` |
-| `DEEPSEEK_API_KEY` | 仅旧版一条龙模式使用；现行两段式无需 |
 
-发送已统一接入公共 `dingtalk-push` CLI（personal-tools/dingtalk-push）：回执去重、unknown 不盲重、关键词预检、token 不落日志；本包不含任何钉钉 HTTP 发送。机器人安全设置用「自定义关键词」（黄金 / 金价，标题「黄金走势研判」恒含「黄金」，预检关键词固定 `黄金`），**不再使用加签**；`GOLD_DINGTALK_SECRET` 已废弃，从 `.env` 移除。同键同内容重跑按回执跳过（duplicate，退出码 0）；同日重写研判属新内容，正常发送。
+钉钉 webhook 是推送凭据，2026-12-07 起集中在 task-web 调度环境：`TASKWEB_DELIVER_GOLD_DINGTALK_WEBHOOK`（群机器人安全设置「自定义关键词：黄金」，勿加签；`TASKWEB_DELIVER_GOLD_DINGTALK_KEYWORD` 可覆盖，缺省 channel 名 `gold`）。task-web 侧经公共 `dingtalk-push` CLI 发送：回执去重（同内容 → duplicate 跳过）、unknown 不盲重、token 不落日志；同日重写研判属新内容，正常发送。
 
 ## 边界
 
 - 不得修改本 SKILL.md，不得改动调用方调度配置；研判正文由模型生成，脚本不改写。
-- 输出摘要：最终回复只写研判要点两三句 + 推送结果，不要粘贴全文。
+- 输出摘要：最终回复只写研判要点两三句，不要粘贴全文。
 - 金十利率预期的口径、缓存与降级规则见 [references/gold-fed-expectations.md](references/gold-fed-expectations.md)；离线排版样例见 [references/preview-sample.md](references/preview-sample.md)。
 - 调度：由 task-web（hermes_trigger → Runs API）统一触发；本 skill 不自带 cron。
