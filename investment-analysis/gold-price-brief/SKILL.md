@@ -3,6 +3,18 @@ name: gold-price-brief
 description: 黄金走势每日研判播报 skill。每日取国内金价/伦敦金/SPDR 持仓/美联储利率预期/RSI 实时数据，生成走势研判（钉钉推送由 task-web deliver 统一投递）。由 task-web 定时触发；数据获取失败时明确失败不推送。不适用于实盘下单或杠杆交易建议。
 ---
 
+## 无人值守执行要点（task-web fallback / agent 非交互）
+
+入口只有两条命令，取数在前、推送在后，中间由你（agent）写研判：
+
+```bash
+python3 <skill-dir>/scripts/gold_price_push.py fetch > <工作目录>/gold-data-<时间戳>.json   # 取数
+PUSH_MODE=1 python3 <skill-dir>/scripts/gold_price_push.py push <数据JSON> <研判md>         # 推送
+```
+
+- 取数失败即整体失败，不推送、不做分析
+- 其余细节见下文「流程」「配置」
+
 # 黄金走势研判播报
 
 数据一律来自取数脚本实时返回，禁止凭模型记忆回答价格类事实；缺失字段保留"资料不足"，不估算、不切换数据源。默认中文输出，注明数据时间（Asia/Shanghai）。结论仅供研究参考。
