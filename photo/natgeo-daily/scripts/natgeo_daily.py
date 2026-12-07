@@ -1,24 +1,19 @@
 #!/usr/bin/env python3
-"""国家地理每日精选：抓取 + 翻译 + 钉钉推送（task-web/skill 版）。
+"""国家地理每日精选：抓取 + 翻译 + 落盘（task-web/skill 版）。
 
 来源：stock-info-dingding/natgeo/natgeo_push.py（2026-11-07 迁入 skill）。
-差异：data 目录改为 skill 内 data/；退出码语义化；httpx→requests；
+2026-12-07 统一推送改造：脚本**不再自带钉钉推送**，只负责抓取、（可选）
+DeepSeek 翻译、落盘两份文件：
+  - data/natgeo_photo_YYYYMMDD.json  结构化数据
+  - data/natgeo_msg_YYYYMMDD.md      钉钉 markdown 消息正文（sidecar）
+推送由 task-web 的内置 deliver（channel=natgeo，经 notify.py + 公共
+dingtalk-push CLI）在 run 成功后统一投递；52 兜底路径上 sidecar 落在
+52 本地，task-web 侧读不到时自动回退 final_response。回执去重与
+「unknown 不盲重」语义由公共 dingtalk-push CLI 负责。
+
+退出码：0=抓取落盘成功；2=当日照片提取失败；4=其他异常。
 调度由 task-web 负责，本脚本不自带 cron。
-
-退出码：0=成功（sent 或 duplicate）；2=当日照片提取失败；3=钉钉推送被拒；
-5=投递结果未知（可能已送达，禁止盲目重发）；4=其他异常。
-
-2026-11-12 改造（重复推送根因修复）：
-- 推送改走公共 dingtalk-push CLI（personal-tools/dingtalk-push）。此前本脚本
-  内联 requests POST，遇到 errcode=-1「系统繁忙」会把同一份正文原样重发，而 -1
-  是受理后的繁忙回执（消息其实已进群）→ 群里出现两条相同推送（2026-11-12
-  "国家地理 · Electric Reef" 即此因）。CLI 用内容哈希做回执去重（同内容 →
-  duplicate 跳过，不再有第二条），且把超时/5xx/响应不可解析归为 unknown、
-  不自动重发。
-- 摄影师提取新增兜底：独立图注（Caption__Credit）与主图 JSON（crdt），
-  补上「署名不在 og:description 正文」时恒为 null 的缺陷。
 """
-import importlib.util
 import json
 import os
 import re
@@ -34,12 +29,6 @@ DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
 DEEPSEEK_MODEL = "deepseek-chat"
 PAGE_URL = "https://www.nationalgeographic.com/photo-of-the-day/"
 DINGTALK_KEYWORD = "国家地理"
-
-# 推送状态（与公共 dingtalk-push CLI 的 status 对齐）
-PUSH_SENT = "sent"
-PUSH_DUPLICATE = "duplicate"
-PUSH_UNKNOWN = "unknown"
-PUSH_FAILED = "failed"
 
 
 def load_skill_env() -> None:
@@ -210,80 +199,6 @@ def extract_from_page(html: str, page_url: str) -> Optional[PhotoItem]:
     return photo
 
 
-def _load_dingtalk_push():
-    """加载正本 dingtalk_push.py（skills 仓库 personal-tools/dingtalk-push），不持有副本。"""
-    configured = os.environ.get("DINGTALK_PUSH_SKILL_DIR")
-    candidates = []
-    if configured:
-        candidates.append(Path(configured).expanduser() / "scripts" / "dingtalk_push.py")
-    for parent in Path(__file__).resolve().parents:
-        for relative in ("personal-tools/dingtalk-push/scripts/dingtalk_push.py",
-                         "skills/personal-tools/dingtalk-push/scripts/dingtalk_push.py"):
-            candidates.append(parent / relative)
-    home = Path.home()
-    for root in (home / ".hermes" / "skills", home / ".codex" / "skills",
-                 home / ".agents" / "skills"):
-        candidates.append(root / "personal-tools" / "dingtalk-push" / "scripts" / "dingtalk_push.py")
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("dingtalk_push_canonical", path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
-    raise ImportError(
-        "未找到正本 dingtalk_push.py（skills 仓库 personal-tools/dingtalk-push/scripts/）；"
-        "安装 dingtalk-push skill，或把 DINGTALK_PUSH_SKILL_DIR 指向其包目录")
-
-
-def push_to_dingtalk(message: str) -> str:
-    """经公共 dingtalk-push CLI 投递一条 markdown；返回状态 sent/duplicate/failed/unknown。
-
-    去重与「结果未知不盲重」由 CLI 的回执负责：
-    - 同一内容再推 → duplicate（跳过，不会出现第二条相同消息）
-    - 超时/5xx/响应不可解析 → unknown（可能已送达，不自动重发）
-    """
-    webhook = os.environ.get("NATGEO_DINGTALK_WEBHOOK", "")
-    if not webhook:
-        print("钉钉推送失败: 未设置 NATGEO_DINGTALK_WEBHOOK（写入 skill 目录 .env 或调度环境后重试）")
-        return PUSH_FAILED
-    if os.environ.get("NATGEO_DINGTALK_SECRET", "").strip():
-        print("钉钉推送失败: 公共 CLI 不支持加签；请把群机器人安全设置改为「自定义关键词」"
-              "（关键词：国家地理），或在 skill .env 里清空 NATGEO_DINGTALK_SECRET")
-        return PUSH_FAILED
-    try:
-        module = _load_dingtalk_push()
-    except ImportError as exc:
-        print(f"钉钉推送失败: {exc}", file=sys.stderr)
-        return PUSH_FAILED
-    try:
-        result = module.send(DINGTALK_KEYWORD, message, webhook=webhook,
-                              keyword=DINGTALK_KEYWORD)
-    except Exception as exc:  # 推送异常统一降级为失败，不做盲目重发
-        print(f"钉钉推送失败: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return PUSH_FAILED
-    status = str(result.get("status") or PUSH_FAILED)
-    if status == PUSH_SENT:
-        print("钉钉推送: 已送达")
-    elif status == PUSH_DUPLICATE:
-        print("钉钉推送: 相同内容此前已发送，按回执跳过（不会再出现第二条）")
-    elif status == PUSH_UNKNOWN:
-        print("钉钉推送: 投递结果未知（可能已送达）——先核对群消息再决定是否重发，禁止盲目重发",
-              file=sys.stderr)
-    else:
-        print(f"钉钉推送: 未送达 status={status} "
-              f"{json.dumps(result, ensure_ascii=False)}", file=sys.stderr)
-    return status
-
-
-def _push_exit_code(status: str) -> int:
-    """推送状态 → 退出码。duplicate 视为成功（此前已送达）；unknown 单列，禁止盲目重发。"""
-    if status in (PUSH_SENT, PUSH_DUPLICATE):
-        return 0
-    if status == PUSH_UNKNOWN:
-        return 5
-    return 3
-
-
 def build_dingtalk_markdown(photo: PhotoItem) -> str:
     lines = [f"### {DINGTALK_KEYWORD} · {photo.title}"]
     if photo.date:
@@ -303,7 +218,9 @@ def main() -> int:
     load_skill_env()
     print(">>> 国家地理每日精选")
     data_dir = Path(__file__).resolve().parent.parent / "data"
-    output_file = data_dir / f"natgeo_photo_{datetime.now().strftime('%Y%m%d')}.json"
+    today = datetime.now().strftime('%Y%m%d')
+    output_file = data_dir / f"natgeo_photo_{today}.json"
+    message_file = data_dir / f"natgeo_msg_{today}.md"
     try:
         html = fetch_page(PAGE_URL)
         page_url = extract_og_tag(html, "og:url") or PAGE_URL
@@ -315,16 +232,11 @@ def main() -> int:
         photo.translated_description = translate_to_chinese(photo.description)
         data_dir.mkdir(parents=True, exist_ok=True)
         output_file.write_text(json.dumps(asdict(photo), ensure_ascii=False, indent=2), encoding="utf-8")
+        # 推送正文 sidecar：task-web deliver（channel=natgeo）读这份文件投递
+        message_file.write_text(build_dingtalk_markdown(photo), encoding="utf-8")
         print(f">>> 数据已保存: {output_file}")
-        status = push_to_dingtalk(build_dingtalk_markdown(photo))
-        code = _push_exit_code(status)
-        if code == 5:
-            print(">>> 钉钉投递结果未知（可能已送达）：先核对群消息再决定是否重发")
-            return 5
-        if code != 0:
-            print(">>> 钉钉推送失败")
-            return 3
-        print(">>> 完成!")
+        print(f">>> 推送正文已保存: {message_file}")
+        print(">>> 完成!（钉钉推送由 task-web deliver 统一投递）")
         return 0
     except Exception as e:
         print(f">>> 错误: {e}")

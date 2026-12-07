@@ -1,38 +1,21 @@
-"""natgeo_daily 回归测试：摄影师提取 + 钉钉投递（走公共 CLI）。
+"""natgeo_daily 回归测试：摄影师提取 + 落盘契约（推送已上收 task-web deliver）。
 
-重点覆盖三个历史缺陷：
-  1. 重复推送：内联 POST 遇 errcode=-1「系统繁忙」会原样重发，而 -1 是受理后的
-     繁忙回执（消息已进群）→ 群里两条相同消息。修复：改走公共 dingtalk-push CLI，
-     回执去重（同内容 → duplicate 跳过）+ 结果未知不盲重（unknown）。
-  2. 摄影师只从 og:description 正文匹配，"Photograph by" 之外的正文内嵌写法恒为 null。
-  3. 署名在正文之外（独立图注 / 主图 JSON crdt）时提取不到 → 补兜底。
+重点覆盖历史缺陷：
+  1. 摄影师只从 og:description 正文匹配，"Photograph by" 之外的正文内嵌写法恒为 null。
+  2. 署名在正文之外（独立图注 / 主图 JSON crdt）时提取不到 → 兜底。
+  3. 2026-12-07 统一推送：脚本不推送，落盘 JSON + 消息 sidecar 供 task-web 投递。
 """
 import importlib.util
+import json
+import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 _SCRIPT = Path(__file__).parents[1] / 'scripts/natgeo_daily.py'
 _spec = importlib.util.spec_from_file_location('natgeo_daily', _SCRIPT)
 assert _spec is not None and _spec.loader is not None
 natgeo_daily = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(natgeo_daily)
-
-
-class StubDingTalkPush:
-    """公共 dingtalk_push 模块替身：记录 send() 调用并返回预设状态。"""
-
-    def __init__(self, status='sent', extra=None):
-        self.status = status
-        self.extra = extra or {}
-        self.calls = []
-
-    def send(self, title, text, *, webhook, keyword=None, **_kwargs):
-        self.calls.append({'title': title, 'text': text,
-                           'webhook': webhook, 'keyword': keyword})
-        result = {'status': self.status}
-        result.update(self.extra)
-        return result
 
 
 class PhotographerTests(unittest.TestCase):
@@ -170,80 +153,46 @@ class CreditFallbackTests(unittest.TestCase):
         self.assertEqual(photo.photographer, 'Manu San Félix')
 
 
-class PushTests(unittest.TestCase):
-    """push_to_dingtalk：走公共 CLI，回执去重 + unknown 不盲重。"""
+class SidecarContractTests(unittest.TestCase):
+    """2026-12-07 统一推送契约：不推送，落盘 JSON + 消息 sidecar。"""
 
-    def setUp(self):
-        self.env = patch.dict(natgeo_daily.os.environ, {
-            'NATGEO_DINGTALK_WEBHOOK': 'https://example.invalid/robot/send?access_token=x',
-            'NATGEO_DINGTALK_SECRET': '',
-        })
-        self.env.start()
-        self.addCleanup(self.env.stop)
+    def test_no_push_symbols(self):
+        """脚本不再持有推送实现（防回潮：推送只能走 task-web deliver）。"""
+        for name in ('push_to_dingtalk', '_load_dingtalk_push', '_push_exit_code'):
+            self.assertFalse(hasattr(natgeo_daily, name), f'不应再有 {name}')
 
-    def _push(self, status='sent', extra=None):
-        stub = StubDingTalkPush(status=status, extra=extra)
-        with patch.object(natgeo_daily, '_load_dingtalk_push', return_value=stub):
-            result = natgeo_daily.push_to_dingtalk('正文')
-        return stub, result
+    def test_markdown_contains_all_fields(self):
+        photo = natgeo_daily.PhotoItem(
+            title='Electric Reef', description='Desc.',
+            translated_description='译文。',
+            image_url='https://i.natgeofe.com/x.jpg',
+            page_url='https://example.com/p', date='2026-12-07',
+            photographer='Nico Ferri')
+        md = natgeo_daily.build_dingtalk_markdown(photo)
+        self.assertIn('### 国家地理 · Electric Reef', md)
+        self.assertIn('Nico Ferri', md)
+        self.assertIn('译文。', md)
+        self.assertIn('![photo](https://i.natgeofe.com/x.jpg)', md)
 
-    def test_sent_is_success(self):
-        stub, status = self._push('sent')
-        self.assertEqual(status, 'sent')
-        self.assertEqual(len(stub.calls), 1)
-        self.assertEqual(stub.calls[0]['keyword'], '国家地理')
-
-    def test_duplicate_is_success_and_not_resent(self):
-        """回归点：同内容再推 → duplicate 跳过，绝不产生第二条相同消息。"""
-        stub, status = self._push('duplicate')
-        self.assertEqual(status, 'duplicate')
-        self.assertEqual(natgeo_daily._push_exit_code(status), 0)
-        self.assertEqual(len(stub.calls), 1)
-
-    def test_unknown_is_not_retried(self):
-        """回归点：结果未知（可能已送达）→ 不自动重发，退出码 5。"""
-        stub, status = self._push('unknown')
-        self.assertEqual(status, 'unknown')
-        self.assertEqual(natgeo_daily._push_exit_code(status), 5)
-        self.assertEqual(len(stub.calls), 1)
-
-    def test_failed_status_maps_to_exit_3(self):
-        stub, status = self._push('failed')
-        self.assertEqual(status, 'failed')
-        self.assertEqual(natgeo_daily._push_exit_code(status), 3)
-        self.assertEqual(len(stub.calls), 1)
-
-    def test_missing_webhook_never_calls_cli(self):
-        with patch.dict(natgeo_daily.os.environ, {'NATGEO_DINGTALK_WEBHOOK': ''}):
-            stub = StubDingTalkPush()
-            with patch.object(natgeo_daily, '_load_dingtalk_push', return_value=stub):
-                status = natgeo_daily.push_to_dingtalk('正文')
-        self.assertEqual(status, 'failed')
-        self.assertEqual(stub.calls, [])
-
-    def test_secret_mode_is_rejected_before_cli(self):
-        """公共 CLI 不做加签；机器人是加签模式时必须显式失败，不能盲推。"""
-        with patch.dict(natgeo_daily.os.environ, {'NATGEO_DINGTALK_SECRET': 'sec'}):
-            stub = StubDingTalkPush()
-            with patch.object(natgeo_daily, '_load_dingtalk_push', return_value=stub):
-                status = natgeo_daily.push_to_dingtalk('正文')
-        self.assertEqual(status, 'failed')
-        self.assertEqual(stub.calls, [])
-
-    def test_missing_cli_is_failure(self):
-        with patch.object(natgeo_daily, '_load_dingtalk_push', side_effect=ImportError('not found')):
-            status = natgeo_daily.push_to_dingtalk('正文')
-        self.assertEqual(status, 'failed')
-
-
-class ExitCodeTests(unittest.TestCase):
-    """退出码语义：0 成功 / 3 被拒 / 5 结果未知。"""
-
-    def test_mapping(self):
-        self.assertEqual(natgeo_daily._push_exit_code('sent'), 0)
-        self.assertEqual(natgeo_daily._push_exit_code('duplicate'), 0)
-        self.assertEqual(natgeo_daily._push_exit_code('failed'), 3)
-        self.assertEqual(natgeo_daily._push_exit_code('unknown'), 5)
+    def test_main_writes_json_and_sidecar(self):
+        """main 的落盘契约：task-web deliver 的 payload_from_path 依赖 sidecar。"""
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_script = (Path(tmp) / 'photo' / 'natgeo-daily' / 'scripts'
+                           / 'natgeo_daily.py')
+            data_dir = fake_script.parent.parent / 'data'
+            html = ('<meta property="og:title" content="Electric Reef">'
+                    '<meta property="og:description" content="A reef. Photograph by Nico Ferri">'
+                    '<meta property="og:image" content="https://i.natgeofe.com/x.jpg">')
+            with patch.object(natgeo_daily, 'fetch_page', return_value=html), \
+                    patch.object(natgeo_daily, '__file__', str(fake_script)):
+                code = natgeo_daily.main()
+            self.assertEqual(code, 0)
+            files = sorted(p.name for p in data_dir.iterdir())
+            self.assertTrue(any(n.startswith('natgeo_photo_') for n in files), files)
+            sidecars = [p for p in data_dir.glob('natgeo_msg_*.md')]
+            self.assertEqual(len(sidecars), 1)
+            self.assertIn('Electric Reef', sidecars[0].read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':
