@@ -1,0 +1,20 @@
+# finance-macro-runner：宏观周采集任务的 task-web 执行镜像（方案 A，2026-12-07）
+# 只提供 python + uv 运行环境；业务代码与 .env 均由 task-web 卷挂载注入，不进镜像。
+# 构建： docker build -f Dockerfile.runner -t finance-macro-runner:latest .
+# 构建/拉取基础镜像如遇网络问题，用 nas-builder-cn buildx builder（见 personal-web 仓库决策记录）。
+FROM python:3.13-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata gcc \
+       libxml2-dev libxslt-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir uv
+
+ENV TZ=Asia/Shanghai
+# 锁定 uv 用镜像自带的 Python 3.11：uv 默认会自装最新 CPython（如 3.15），
+# 而 lxml/akshare 在新版本没有预编译 wheel，会退回源码编译并失败。
+ENV UV_PYTHON=3.13 \
+    UV_PYTHON_PREFERENCE=only-system
+WORKDIR /fm
+
+# 默认命令由 task-web tasks.yaml 指定（bash scripts/cron_run_skill.sh <skill>），此处不设 CMD
