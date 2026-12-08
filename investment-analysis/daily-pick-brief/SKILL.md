@@ -5,6 +5,12 @@ description: 每日财报阅读选股播报 skill。Use when Hermes/task-web 需
 
 # 每日财报阅读（daily-pick）
 
+> ⭐ **task-web cron 场景（2026-12-08 起）不适用本文的投递章节**：两个定时任务
+> （hermes-daily-pick / hermes-daily-industry）的 RSS 与钉钉投递已由 task-web deliver
+> 统一完成——模型只负责把全文与摘要按上述命名落到 `data/reports/`，**不要**调用
+> `publish_report.py`/`rss_relay_client.py`/任何推送脚本，也不要在摘要里编造 detail_url。
+> 下文「第 5 步」的投递契约仅适用于交互式手动使用场景。
+
 本 skill 是**自包含独立闭环**：选股脚本在本 skill 的 `scripts/` 里，数据在本 skill 的
 `data/` 里，不依赖 stock-info-dingding 仓库。流程：**跑选股脚本 → 读结果 → 依次执行
 两个 AI skill → 推送产物**。不经 Hermes Runs API 提交分析任务，分析由 agent 在本会话
@@ -40,17 +46,19 @@ daily-pick-brief/
 >
 > 第 2 步的读取逻辑两段共用；第二段发现历史最后一条不是今天，如实转述后结束。
 
-### 第 1 步：执行选股主流程（真实推送）
+### 第 1 步：执行选股主流程（落盘主卡片，不推送）
 
 ```bash
 cd ~/.hermes/skills/daily-pick-brief && \
-  HERMES_ENABLED=0 DAILY_PICK_ONCE_DAILY=1 PUSH_MODE=1 python3 scripts/daily_pick.py
+  HERMES_ENABLED=0 DAILY_PICK_ONCE_DAILY=1 python3 scripts/daily_pick.py
 ```
 
 - `HERMES_ENABLED=0`：显式声明不走 Runs API（脚本已无该链路，此为防御性守卫）。
 - 脚本内建守卫：`DAILY_PICK_ONCE_DAILY=1` 时若 `data/daily_pick_history.json` 显示今日
   已推送 → 输出"今日已推送 XXX"并正常退出（退出码 0），不是失败。
-- 去重与推送历史由脚本维护（推送成功才落盘），agent 不得手工编辑历史文件。
+- 去重与历史由脚本维护（主卡片落盘成功才记历史），agent 不得手工编辑历史文件。
+- **2026-12-08 起脚本不推送钉钉**：主卡片落盘到 `data/reports/pick-card-YYYYMMDD.md`，
+  推送由 task-web deliver（channel=caibao）统一投递，不要 `PUSH_MODE=1`，不要调任何推送脚本。
 
 ### 第 2 步：读取选股结果
 
@@ -64,7 +72,9 @@ cd ~/.hermes/skills/daily-pick-brief && \
 
 按 `financial-statement-analysis` skill 执行，输入：股票代码 + 报告期。
 产物 Markdown 存 `data/reports/{code}-{period}-fsa-{yyyymmdd}.md`。
-写完**必须接着执行第 5 步投递**（RSS → 钉钉摘要），只落盘不算完成。
+写完**必须接着产出投递 sidecar**（2026-12-08 起不直接投递）：每份分析另写一个钉钉摘要文件
+`data/reports/{同名前缀}-digest-{yyyymmdd}.md`（300–450 字摘要，**不含链接**——推送由
+task-web deliver 统一投递，你写摘要时 detail_url 尚未生成）。全文 md + 摘要 md 都落盘才算完成。
 
 ### 第 4 步：年报行业学习（AI skill：annual-report-industry-learning）——第二段（hermes-daily-industry）执行
 

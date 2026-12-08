@@ -531,7 +531,7 @@ def test_main_dry_run_does_not_push(monkeypatch, capsys) -> None:
     import daily_pick
 
     monkeypatch.setattr(daily_pick, "fetch_hot_codes", list)
-    monkeypatch.setenv("PUSH_MODE", "0")
+    monkeypatch.setenv("DAILY_PICK_DRY_RUN", "1")
     rc = daily_pick.main()
     out = capsys.readouterr().out
     assert rc == 0
@@ -539,21 +539,11 @@ def test_main_dry_run_does_not_push(monkeypatch, capsys) -> None:
     assert "测试模式" in out
 
 
-def test_main_push_mode_invokes_webhook(monkeypatch, tmp_path) -> None:
+def test_main_writes_card_sidecar_and_history(monkeypatch, tmp_path) -> None:
+    """2026-12-08 统一推送契约：不推送，主卡片落盘 sidecar 供 task-web deliver。"""
     import daily_pick
 
-    captured: dict = {}
-
-    class FakePusher:
-        def __init__(self, webhook=None, keyword=None):
-            captured["webhook"] = webhook
-            captured["keyword"] = keyword
-
-        def push_markdown(self, title, content):
-            captured["title"] = title
-            captured["content"] = content
-            return True
-
+    assert not hasattr(daily_pick, "DingTalkPusher"), "不应再有推送实现"
     monkeypatch.setattr(daily_pick, "fetch_hot_codes", lambda: ["SH600519"])
 
     import pandas as pd
@@ -563,19 +553,25 @@ def test_main_push_mode_invokes_webhook(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(daily_pick, "fetch_market_cap_via_tencent", lambda codes: {"600519": 16_144.0})
     monkeypatch.setattr(daily_pick, "is_in_csv", lambda c: True)
     monkeypatch.setattr(daily_pick, "fetch_industry_for_code", lambda c: "白酒")
-    monkeypatch.setattr(daily_pick, "DingTalkPusher", FakePusher)
-    monkeypatch.setenv("PUSH_MODE", "1")
-    monkeypatch.setenv("DAILY_PICK_WEBHOOK", "https://oapi.dingtalk.com/robot/x")
-    # 隔离真实 .env：HERMES_ENABLED=1 会让 main() 在推送后连真实 Hermes API
+    monkeypatch.setattr(daily_pick, "fetch_real_listing_date", lambda c: None)
+    monkeypatch.setattr(daily_pick, "fetch_report_urls", lambda c: [])
     monkeypatch.setenv("HERMES_ENABLED", "0")
-
     monkeypatch.setattr(daily_pick, "HISTORY_PATH", tmp_path / "h.json")
+    # data/reports 落到临时目录（skill_dir 固定，改用重指 _skill_dir 不可行 →
+    # 直接 patch reports 目录推导所依赖的 _skill_dir 常量）
+    real_skill_dir = daily_pick._skill_dir
+    fake_skill_dir = tmp_path / "skill"
+    (fake_skill_dir / "data").mkdir(parents=True)
+    monkeypatch.setattr(daily_pick, "_skill_dir", fake_skill_dir)
+
     rc = daily_pick.main()
 
     assert rc == 0
-    assert captured["title"].startswith("【财报阅读】")
-    assert "600519" in captured["content"]
-    assert (tmp_path / "h.json").exists()  # history 已保存
+    sidecars = list((fake_skill_dir / "data" / "reports").glob("pick-card-*.md"))
+    assert len(sidecars) == 1
+    content = sidecars[0].read_text(encoding="utf-8")
+    assert "【财报阅读】" in content and "600519" in content
+    assert (tmp_path / "h.json").exists()  # 落盘成功即记历史
 
 def test_extract_announcement_id() -> None:
     from daily_pick import _extract_announcement_id

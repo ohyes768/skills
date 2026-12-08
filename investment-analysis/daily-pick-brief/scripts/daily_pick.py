@@ -26,35 +26,6 @@ from pathlib import Path
 import pandas as pd
 import requests
 
-def _import_dingtalk_push():
-    """加载正本 dingtalk_push.py（skills 仓库 personal-tools/dingtalk-push），不持有副本。"""
-    import importlib.util
-
-    configured = os.environ.get("DINGTALK_PUSH_SKILL_DIR")
-    candidates = []
-    if configured:
-        candidates.append(Path(configured).expanduser() / "scripts" / "dingtalk_push.py")
-    for parent in Path(__file__).resolve().parents:
-        for relative in ("personal-tools/dingtalk-push/scripts/dingtalk_push.py",
-                         "skills/personal-tools/dingtalk-push/scripts/dingtalk_push.py"):
-            candidates.append(parent / relative)
-    home = Path.home()
-    for root in (home / ".hermes" / "skills", home / ".codex" / "skills",
-                 home / ".agents" / "skills"):
-        candidates.append(root / "personal-tools" / "dingtalk-push" / "scripts" / "dingtalk_push.py")
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("dingtalk_push_canonical", path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
-    raise ImportError(
-        "未找到正本 dingtalk_push.py（skills 仓库 personal-tools/dingtalk-push/scripts/）；"
-        "安装 dingtalk-push skill，或把 DINGTALK_PUSH_SKILL_DIR 指向其包目录")
-
-
-DingTalkPusher = _import_dingtalk_push().DingTalkPusher
-
 # 自动加载 .env（与 a_stock_push.py 同款做法）
 # skill 目录契约：.env / data/ 在 skill 根目录，scripts/ 下只有脚本与 CSV。
 _skill_dir = Path(__file__).resolve().parent.parent
@@ -800,9 +771,6 @@ def run_pipeline(
 
 
 def main() -> int:
-    push_mode = os.environ.get("PUSH_MODE", "0")
-    is_dry_run = push_mode != "1"
-
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -811,7 +779,7 @@ def main() -> int:
     print(
         f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 开始每日财报阅读..."  # noqa: DTZ005
     )
-    print(f"推送模式: {'测试模式（仅打印）' if is_dry_run else '正式推送'}")
+    print(f"模式: {"测试（仅打印）" if os.environ.get("DAILY_PICK_DRY_RUN") == "1" else "落盘 sidecar（推送由 task-web deliver 投递）"}")
 
     cfg = PickConfig()
     history = History.load(HISTORY_PATH)
@@ -834,32 +802,30 @@ def main() -> int:
 
     pick, content, new_history = run_pipeline(today, cfg, history, rng)
 
-    if is_dry_run:
+    if os.environ.get("DAILY_PICK_DRY_RUN") == "1":
         print("  - [测试模式] 消息内容:")
         print(content)
         return 0
 
-    print("  - 推送钉钉中...")
-    try:
-        webhook = os.environ.get("DAILY_PICK_WEBHOOK")
-        pusher = DingTalkPusher(webhook=webhook, keyword="财报")
-        # 机器人关键词为「财报」，标题必须包含
-        title = (
-            f"【财报阅读】{pick.name}（{pick.code}）"
-            if pick is not None
-            else "【财报阅读】今日无可推荐"
-        )
-        ok = pusher.push_markdown(title=title, content=content)
-        print(f"  - {'推送成功' if ok else '推送失败'}")
-        if ok and pick is not None:
-            # 深度分析由 daily-pick-brief skill 编排：agent 读历史 JSON 后
-            # 直接执行 financial-statement-analysis / annual-report-industry-learning，
-            # 脚本只负责选股与主推送，不再经 hermes_client 提交 Runs API。
-            new_history.save(HISTORY_PATH)
-        return 0 if ok else 1
-    except Exception as exc:  # noqa: BLE001
-        print(f"钉钉推送异常: {exc}")
-        return 1
+    # 2026-12-08 统一推送改造：不再直接推钉钉，把主卡片落盘 sidecar，
+    # 由 task-web deliver（channel=caibao）在 run 成功后统一投递。
+    # 防重守卫语义不变：守卫命中则上方已 return；写盘成功即记历史。
+    title = (
+        f"【财报阅读】{pick.name}（{pick.code}）"
+        if pick is not None
+        else "【财报阅读】今日无可推荐"
+    )
+    reports_dir = _skill_dir / "data" / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    sidecar = reports_dir / f"pick-card-{today.strftime('%Y%m%d')}.md"
+    sidecar.write_text(f"# {title}\n\n{content}", encoding="utf-8")
+    print(f"  - 主卡片已落盘: {sidecar}（钉钉推送由 task-web deliver 统一投递）")
+    if pick is not None:
+        # 深度分析由 daily-pick-brief skill 编排：agent 读历史 JSON 后
+        # 直接执行 financial-statement-analysis / annual-report-industry-learning，
+        # 脚本只负责选股与主卡片落盘，不再经 hermes_client 提交 Runs API。
+        new_history.save(HISTORY_PATH)
+    return 0
 
 
 if __name__ == "__main__":
