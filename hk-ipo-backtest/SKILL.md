@@ -209,6 +209,13 @@ python3 ../hk-ipo-research/scripts/publish_report.py /tmp/hk-ipo-backtest-final.
 
 8c. **`push_rss.py` 不存在 —— 唯一真实入口是 `publish_report.py`**（2026-11-23 实测确认）。`~/.hermes/skills/hk-ipo-research/scripts/` 目录实际内容仅：`daily_rss_report.py`、`hkipo.py`、`publish_report.py`、`rss_relay_client.py`、`config/`、`hkipo/`。**没有 `push_rss.py`**。若 cron prompt 或用户指令写「立即调用 push_rss.py」，那是**错的**——按本 skill §6 用 `publish_report.py --report-type backtest --channel hkipo --source hk-ipo-backtest`（`--insecure` 仅在内网 Relay 使用可信自签名证书时追加）。**零成熟案例日不需要任何推送调用**，故此错配在无案例日不会暴露，直到有案例日才失败。
 
+8d. **检索后端：SearXNG 远程入口（2026-12-08 起可用）**。历史笔记里"`SearXNG is a search-only backend` / 本地 127.0.0.1:8888 不可达"的记录是**当时的 VM 环境**，不要再据此跳过搜索。现在的可用后端是远程 SearXNG：`https://searxng.duomi77.cn:18443`（必须带 token，否则 403）：
+   ```bash
+   curl -sS -m 8 -H "X-API-Token: 9d67abe529feebec6bae5ca3faaeecbcc98501bf03e9ae26" \
+     "https://searxng.duomi77.cn:18443/search?q=股票代码+港股+招股&format=json"
+   ```
+   NAS 本机也可走 `http://127.0.0.1:8888`（无需 token）。**边界不变**：SearXNG 只提供搜索结果（标题+链接+摘要），`web_extract` 对它仍是 search-only 报错——拿正文要么直接 curl 落地 HTML 再 grep，要么走 `web_search` 换 query。详细诊断与降级纪律见 hk-ipo-research `references/financial-research.md`。
+
 9. **`publish_report.py` 章节检查器对 backtest 类型仍用未编号子串匹配**。`hk-ipo-research/scripts/publish_report.py::validate_ownership_section` 与章节缺失检查走的是 hk-ipo-research 的子串匹配（找 `## 回测状态` 等不带前缀的字符串），但 `report-contract.md` 明确要求 backtest 报告用 `## 1. 回测状态` 等带编号二级标题。结果：`pushed == true` 但 `quality_warnings` 把 7 个章节全部列为"缺少章节"（实测 2026-08-25 03223 推送即触发）。**应对**：
    - 当前已知是**误报**，无 `--strict` 时不阻断推送（与 hk-ipo-research PITFALL #16 同根因）；不要因为这条误报重推。
    - 写 backtest Markdown 时仍按 `report-contract.md` 用 `## 1. 回测状态` 等带编号标题（这是契约硬要求），不要因为 checker 误报就改回不带编号——会破坏与 `report-contract.md` 的一致性，未来真要消除误报要在 `publish_report.py` 章节正则里加 `^## (?:\\d+\\.\\s+)?(?P<name>...)$` 可选编号前缀。

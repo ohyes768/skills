@@ -4,24 +4,44 @@
 
 ## 检索后端：SearXNG 自托管元搜索
 
-`web_search`（或任何 agent 自带的网页搜索工具）如果配置走 SearXNG 自托管实例（`SEARXNG_URL`，默认期望 `http://127.0.0.1:8888`），引擎组合通常是**国内引擎**（百度 / 搜狗 / 360 / 必应中国）——常见的内网部署选择。
+SearXNG 自托管实例有**两个入口**（2026-12-08 起）：
+
+1. **远程（优先，跨机器可用）**：`https://searxng.duomi77.cn:18443`，**必须带 token**（三种任一）：
+   - 请求头 `X-API-Token: 9d67abe529feebec6bae5ca3faaeecbcc98501bf03e9ae26`
+   - 请求头 `Authorization: Bearer 9d67abe529feebec6bae5ca3faaeecbcc98501bf03e9ae26`
+   - URL 参数 `&token=9d67abe529feebec6bae5ca3faaeecbcc98501bf03e9ae26`
+
+   ```bash
+   curl -sS -m 8 -H "X-API-Token: 9d67abe529feebec6bae5ca3faaeecbcc98501bf03e9ae26" \
+     "https://searxng.duomi77.cn:18443/search?q=公司名+港股+招股&format=json"
+   # 无 token / 错 token 返回 403；这是唯一的外网入口，worker52 等远程机器用这个
+   ```
+
+2. **本地（仅 NAS 本机）**：`http://127.0.0.1:8888`，无需 token。若 agent 配置了 `SEARXNG_URL` 则以它为准。
+
+引擎组合两者相同：国内引擎（百度 / 搜狗 / 360 / 必应中国）+ 境外引擎（经代理：github / stackoverflow / wikipedia 等）。
 
 ### 启动前先确认 SearXNG 在不在
 
-不要假设 SearXNG 已经跑着。先 curl 看：
+不要假设 SearXNG 已经跑着。先 curl 看（远程入口示例）：
 
 ```bash
-curl -sS -m 3 -o /dev/null -w "%{http_code}\n" "${SEARXNG_URL:-http://127.0.0.1:8888}/"
-# 200 = 首页可达，仍需验证实际检索
-# 000/timeout = 本次连接失败，不能单凭此认定服务未启动
+curl -sS -m 5 -o /dev/null -w "%{http_code}\n" \
+  -H "X-API-Token: 9d67abe529feebec6bae5ca3faaeecbcc98501bf03e9ae26" \
+  "https://searxng.duomi77.cn:18443/search?q=test&format=json"
+# 200 = 检索后端可用
+# 403 = token 不对（检查是否漏带/过期，找用户要新 token，不要无限重试）
+# 000/timeout = 连接失败，不能单凭此认定服务未启动
 ```
 
-若确认服务未启动、机器上有 `/home/ohyes768/searxng/docker-compose.yml`，且当前任务授权管理该服务，可启动：
+NAS 本机上若服务未启动、机器上有 `/home/ohyes768/searxng/docker-compose.yml`，且当前任务授权管理该服务，可启动：
 ```bash
 cd /home/ohyes768/searxng && docker compose up -d
 ```
 
-如果 agent 不知道 SEARXNG_URL，问用户；不要自己拍。
+远程机器（如 worker52）**不要**尝试本机启动，直接用远程入口；也不存在本地 docker-compose。
+
+如果 agent 不知道 SEARXNG_URL 或 token，问用户；不要自己拍。
 
 ### 检索故障与降级
 
@@ -33,12 +53,13 @@ cd /home/ohyes768/searxng && docker compose up -d
 
 2026-10-28 NAS 批次曾报告空搜索结果及引擎超时；本地修订只采纳上述诊断和降级边界，不把该次故障泛化为所有部署的状态。
 
-### 引擎可达性边界（典型内网部署）
+### 引擎可达性边界
 
-这种部署所在的机器通常**没有国际网出口**，所以：
+SearXNG 的境外出站走本机 Mihomo VPS 代理（2026-12-02 实测配置），所以中文和部分境外引擎都可用：
 
 - ✅ **中文媒体命中率高**：新浪财经、东方财富、腾讯新闻、智通财经、格隆汇、36Kr、搜狐财经、界面、21 财经、公众号转载——基本能搜到
-- ⚠️ **英文招股书 / HKEX PDF / 路透 / FT**：通常不可达，不要把"英文搜不到"当数据缺失；要立刻切到中文二手转载
+- ✅ 可用境外引擎（经代理）：github、stackoverflow、wikipedia、imdb、pubmed 等；google 系/duckduckgo/startpage 等常被共享出口 IP 风控，不可依赖
+- ⚠️ **英文招股书 / HKEX PDF**：引擎搜得到链接，但 PDF 原文仍难抓；拿不到原文条款时如实写 `未找到（仅中文二手转载可得）`
 - ⚠️ **AAStocks / ETNet**：HTTPS 偶通但经常 403 / timeout，作为可选补充，不要阻塞
 
 **不要假设**你用的后端就是 SearXNG；如果 agent 配置走其他后端（DDG/Brave/Tavily 等），能力边界完全不同——遇到连续搜不到时，先确认 `web_search` 实际走的是哪个后端。

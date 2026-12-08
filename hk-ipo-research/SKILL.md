@@ -221,6 +221,7 @@ python3 scripts/hkipo.py tradesmart tracker 02261
      4. **如果 cron batch ≥ 3 只**：第 1 次 `web_extract` 失败后，本批后续标的**不要再尝试** `web_extract`，直接走 `web_search` 路径
    - **历史验证**：2026-09-17 cron 跑 09856 + 06700 时，2 次 `web_extract` 均失败 → 直接转 `web_search` 拿到全部字段；12 次工具调用 ≤ 30 预算。
    - **根因猜测**：SearXNG 默认 extract 后端需 `web.extract_backend` 显式配置为 firecrawl/tavily/exa/parallel，本地 VM 未配；不是临时网络抖动，是配置缺失。
+   - **2026-12-08 更新**：SearXNG 搜索后端现在有了跨机器入口 `https://searxng.duomi77.cn:18443`（必须带 token，见 [references/financial-research.md](references/financial-research.md)），worker52 等远程机器可直接 curl 检索，不再需要降级到公开搜索页。但 **`web_extract` 的 search-only 边界不变**——SearXNG 只出搜索结果（标题/链接/摘要），抓正文仍按上面 2/3/4 条降级（curl 落地 HTML + grep，或 web_search 换 query）。
 16. **`publish_report.py` 章节检查是子串匹配、不是 fuzzy match**。实测 2026-08-18 推送 03223 时，正文同时包含 `## 1. 关键 Offer Terms`、`## 2. 热度`、`## 3. 财务基本面`、`## 4. 业务与股东`、`## 5. 评分`、`## 8. 数据来源` 等带编号前缀的章节，但 `publish_report.py` 返回的 `quality_warnings` 仍把六个章节全部列为"缺少章节"。原因是 checker 严格匹配 `## 关键 Offer Terms`、`## 热度` 等不带前缀的字符串，对 `## N. ` 前缀视作不命中。
    - **应对**：写最终 Markdown 时，二级标题**不要加编号前缀**，直接写 `## 关键 Offer Terms`、`## 热度`、`## 财务基本面`、`## 业务与股东`、`## 评分`、`## 建议`、`## 风险提示`、`## 数据来源`。表头 / 子节标题用三级或四级编号（如 `### 阶段 1：…`）即可保留层次。
    - 这是**误报**：`quality_warnings` 不影响 `pushed == true`，无 `--strict` 时不阻断推送；同一天不要因为这条误报重推。
