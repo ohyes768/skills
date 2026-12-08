@@ -16,11 +16,16 @@
 参考：
 - 港交所上市规则第18章
 """
+from __future__ import annotations
 
 import argparse
 import json
 import math
-from typing import Any, Optional, TypedDict
+from typing import Any, Optional
+try:
+    from typing import TypedDict
+except ImportError:  # Python 3.7
+    from typing_extensions import TypedDict
 
 # ============================================================
 # 核心常量（基于历史数据拟合）

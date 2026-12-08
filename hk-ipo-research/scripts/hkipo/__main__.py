@@ -1,3 +1,4 @@
+from __future__ import annotations
 #!/usr/bin/env python3
 """港股打新研究助手 CLI（TradeSmart 主数据源）。"""
 
