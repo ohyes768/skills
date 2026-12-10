@@ -2,7 +2,7 @@
 name: stock-four-level-valuation
 description: Use when a single A-share company needs 重仓、加仓、减仓、全卖 price observation levels, valuation review, or reuse of existing financial and business-quality research; also when a caller needs structured four-level valuation output independent of a stock-watchlist website.
 metadata:
-  version: 1.4.0
+  version: 1.5.0
 ---
 
 # 单股四挡位估值

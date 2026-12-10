@@ -15,7 +15,9 @@ finalize 成功将完整JSON打印stdout，并原子保存到明确的output；c
 
 ## 2. stock.json
 
-恰好 `code/name/as_of/currency`：代码六位字符串，公司名非空，日期YYYY-MM-DD，币种CNY。name与code都必须经输入核对，程序只能比较传入身份一致性，不能证明实际证券名称。
+必填 `code/name/as_of/currency`：代码六位字符串，公司名非空，日期YYYY-MM-DD，币种CNY。name与code都必须经输入核对，程序只能比较传入身份一致性，不能证明实际证券名称。
+
+可选 `market`（1.5.0 起）：恰为 `realtime/price_date`，realtime 为正数现价、price_date 为 YYYY-MM-DD 或 null。调用方内联了行情快照时必须回填；带 market 时 check 强制现价一致性——report_md 必须引用该现价（两位小数），且所有标注「现价/基准价/最新价/收盘价」的数字都必须等于 realtime（容差 0.01），另造基准价直接判失败。
 
 ## 3. draft.json
 

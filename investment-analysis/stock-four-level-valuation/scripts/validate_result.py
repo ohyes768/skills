@@ -47,6 +47,7 @@ DRAFT_KEYS = ("code", "name", "as_of", "currency", "status", "summary", "confide
               "risks", "invalidation_conditions", "data_gaps", "evidence", "analysis",
               "valuation")
 STOCK_KEYS = ("code", "name", "as_of", "currency")
+MARKET_KEYS = ("realtime", "price_date")
 ANALYSIS_KEYS = ("business", "normalization", "dividend", "valuation", "risk")
 EVIDENCE_KEYS = ("id", "title", "kind", "origin", "locator", "period", "published_at",
                  "accessed_at", "verification")
@@ -140,13 +141,47 @@ def read_skill_version(skill_path):
 
 def _validate_stock(stock):
     _require(isinstance(stock, dict), "stock: expected object")
-    _exact_keys(stock, STOCK_KEYS, "stock")
+    keys = set(stock)
+    _require(set(STOCK_KEYS) <= keys, "stock: missing required keys")
+    extra = keys - set(STOCK_KEYS)
+    _require(extra <= {"market"}, f"stock: unsupported extra keys {sorted(extra)}")
     _require(isinstance(stock["code"], str) and CODE_RE.fullmatch(stock["code"]),
              "stock.code: six ASCII digits required")
     _text(stock["name"], "stock.name")
     _strict_date(stock["as_of"], "stock.as_of")
     _require(stock["currency"] == "CNY", "stock.currency: only CNY is supported")
+    if "market" in stock:
+        market = stock["market"]
+        _require(isinstance(market, dict), "stock.market: expected object")
+        _exact_keys(market, MARKET_KEYS, "stock.market")
+        rt = market["realtime"]
+        _require(isinstance(rt, (int, float, Decimal)) and not isinstance(rt, bool)
+                 and Decimal(str(rt)) > 0, "stock.market.realtime: positive number required")
+        if market["price_date"] is not None:
+            _strict_date(market["price_date"], "stock.market.price_date")
     return stock
+
+
+def _check_price_consistency(stock, report_md):
+    """现价一致性闸门：报告引用的现价/基准价必须来自 stock.market.realtime。
+
+    快照已内联给定现价时，报告不得另造基准价——2026-12-10 格力案例中模型引用了
+    与快照无关的 55.88 作基准，快照价 40.56 反而没进报告。
+    """
+    market = stock.get("market") or {}
+    rt = market.get("realtime")
+    if rt is None:
+        return
+    rt_dec = Decimal(str(rt))
+    rt_text = f"{rt_dec:.2f}"
+    _require(rt_text in (report_md or "").replace(",", ""),
+             f"report_md: must cite current price {rt_text} from stock.market.realtime")
+    for match in re.finditer(r"(?:现价|基准价|最新价|收盘价)[^0-9]{0,8}([0-9]+(?:\.[0-9]+)?)",
+                             report_md or ""):
+        cited = Decimal(match.group(1))
+        _require(abs(cited - rt_dec) <= Decimal("0.01"),
+                 f"report_md: price {match.group(1)} labelled 现价/基准价 must equal "
+                 f"market.realtime {rt_dec} (tolerance 0.01)")
 
 
 def _bounded_text(value, label, max_chars):
@@ -502,6 +537,8 @@ def check(result, stock, skill_path):
     else:
         _require(valuation is None, "result.valuation: non-ready requires null")
         draft["valuation"] = None
+    if status == "ready":
+        _check_price_consistency(stock, result["report_md"])
     recomputed = finalize(draft, stock, skill_path=skill_path)
     _deep_compare(recomputed, result, "$")
     return {"status": "ok", "code": stock["code"], "as_of": stock["as_of"]}
