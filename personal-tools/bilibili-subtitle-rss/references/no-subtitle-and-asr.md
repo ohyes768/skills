@@ -19,6 +19,31 @@
 - **`subtitle.list: []` 不代表视频没字幕**，要同时看 `lan` 字段。`lan: ""` 才是真没有。
 - 同系列 3/6 集有字幕、3/6 没有，是常态——**单集漏传很常见**，不代表账号或接口问题。
 
+### 陷阱：`x/player/v2`（非 wbi）返回的是**诱饵字幕**
+
+裸 curl 打 `x/player/v2?aid=&cid=`（**不带 wbi**）时，B 站会返回**看起来正常、实际完全错配**的字幕：
+
+- `subtitle.subtitles` 里有 `lan: "ai-zh"` 的条目，`subtitle_url` 指向 `aisubtitle.hdslb.com`，下载到的 JSON 结构也合法（有 `body`、有 `from`/`to`/`content`）。
+- **但内容是别的视频的**：同一 BV 连续请求几次会分别拿到 iPhone 16 发布、减肥法、日本女友、恐怖直立猿等毫不相干的内容；`subtitle_url` 的路径哈希每次都变。
+- 更坑的是 `x/web-interface/view` 的 `subtitle.list: []` 与 `x/player/v2` 的非空结果**互相矛盾**——前者才是可信的"平台侧没挂字幕"信号。
+
+**结论**：判定无字幕只用 `bili` CLI（内部已签名）+ 浏览器真实加载拦包。`x/player/v2` 的返回**不可作为任何方向的证据**，更不能把它的内容写进稿子。
+
+### 判定用的 WBI 签名自实现（仅在需要排除"工具问题"时）
+
+当必须确认"是我这个签名实现有 bug"还是"平台真的没字幕"时，可用 Python 复刻 WBI 签名。**验证标准是同一个签名实现对多个已知有字幕的 BV 都能返回非空 subtitles**：
+
+```python
+TAB = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52]
+# 1) nav 接口取 wbi_img.img_url / sub_url 的文件名，拼成 raw
+# 2) mixin = ''.join(raw[i] for i in TAB)[:32]
+# 3) 参数按 key 排序 + wts，urlencode 后去掉 [!'()*]，拼 mixin → md5 → w_rid
+```
+
+参数集参考浏览器实际请求：`aid, cid, isGaiaAvoided, web_location, dm_img_list, dm_img_str, dm_cover_img_str, dm_img_inter, x-bili-device-req-json, x-bili-locale-json`。用 `/x/web-interface/nav` 的 `wbi_img` 取 key，不要用页面 `__INITIAL_STATE__.defaultWbiKey`（可能是旧的）。
+
+**自检纪律**：签名实现必须先在 2 个以上**已知有字幕**的 BV 上验证能返回非空 subtitles，再用于判定"目标视频无字幕"。否则就是用一个坏尺子量东西。
+
 ## 二、ASR 回退（用户明确同意后才做）
 
 skill 默认禁止自行触发 ASR。以下路径在用户点头后使用。
@@ -41,7 +66,23 @@ uvx --from 'git+https://github.com/ZeroMarker/bilibili-cli.git@6962d5b' --with a
 - 87 分钟视频 → 210 段，约 161MB
 - `$AUDIO_DIR` 是临时目录，只用于本次转写；不要复用其他 BV 的目录
 
-### 方案 A：FunASR 容器（首选）
+### 先定语言再选引擎：英文内容用 faster-whisper，不要用 FunASR
+
+FunASR 跑的是 **SenseVoiceSmall（中文为主）**。纯英文访谈它能吐出英文词，但会：
+- 到处插中文垃圾标点（`。` `，` `。` `，`），同一句里反复出现；
+- 漏词吞词（实测 `Japan moved out their industries` 丢了主语，`1997` 变成 `997`）；
+- 专名错字更多。
+
+实测同一段（BV1NzC7zQEZH seg_000）：
+
+| 引擎 | 输出 |
+|---|---|
+| FunASR | `I think those period now with that period ,，I think the bigger move of Japanese capital Japanese factories to Southeast Asia came after...` |
+| faster-whisper small | `I think those periods, now with that period I think the big move of Japanese capital, Japanese factories to Southeast Asia came after...` |
+
+**规则**：中文视频走 FunASR 容器；**英文/中英混合视频走 faster-whisper**。判断方法：先跑 2~3 段，看是否夹中文标点、是否漏词；不要等全片跑完才发现。
+
+### 方案 A：FunASR 容器（中文视频首选）
 
 容器：`funasr-asr`，SenseVoiceSmall + fsmn-vad + ct-punc，部署在 `/home/ohyes768/funasr-asr/`（docker compose 管理，restart: unless-stopped）。
 
@@ -62,6 +103,44 @@ curl -s -X POST http://127.0.0.1:10301/asr -F "file=@$AUDIO_DIR/seg_000.wav"
 - **长视频直传**：小视频（<10 分钟）可把 `bili audio` 换成整文件直传 `/asr`（容器内 VAD 自动切段），一段请求搞定；更长的仍建议用 25s 分段，避免单请求内存峰值过高（容器限额 3G）。
 - 段间拼 `text` 即全文；正文按 skill 的合并分段规则再处理。
 
+### 方案 B：faster-whisper（英文/中英混合视频首选）
+
+FunASR 是中文模型，英文内容质量差（见上文对比）。英文视频改用 **faster-whisper**（本机 `/home/ohyes768/agent/hermes-agent/venv`，已装 faster_whisper 1.2.1 + zhconv + av）。
+
+**模型下载**（本机 HF 直连不通，必须走镜像）：
+
+```bash
+HF_ENDPOINT=https://hf-mirror.com /home/ohyes768/agent/hermes-agent/venv/bin/python -c "
+from huggingface_hub import snapshot_download
+print(snapshot_download('Systran/faster-whisper-small', allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.txt']))
+"
+```
+
+- `small`（~480MB）英文访谈够用；`medium`（~1.5GB）更准但 CPU 上慢到不可用（实测单段 25s 音频要 **5 分半**，35 段不可能跑完）。
+- **HF 直连 `huggingface.co` 返回 Network unreachable**，`HF_ENDPOINT=https://hf-mirror.com` 是唯一可行路径。
+- 缓存目录 `~/.cache/huggingface/hub/models--Systran--faster-whisper-*`。
+
+**逐段转写脚本要点**（放 `/tmp/bili_audio/<BV>/whisper_run.py`）：
+
+```python
+from faster_whisper import WhisperModel
+model = WhisperModel(SIZE, device='cpu', compute_type='int8', cpu_threads=4)
+segments, info = model.transcribe(wav, language='en', vad_filter=True,
+                                  beam_size=1, condition_on_previous_text=False)
+```
+
+关键参数与踩坑：
+
+- `compute_type='int8'` + `cpu_threads=4`（本机 4 核）。
+- `condition_on_previous_text=False` —— 25 秒一段独立切分时必须关掉，否则前一段的幻觉会滚雪球重复。
+- `beam_size=1`（greedy）—— 提速；`small` 模型下质量损失可接受。
+- `vad_filter=True` —— 去静音，段边界更准。
+- **逐段独立调用 `transcribe()`，不要整片一次性 transcribe**：一次性的调用在 CPU 上极慢（medium 实测单段 5.5 分钟且不出结果）；逐段 small 全 35 段约 **5 分钟**（每段 5~14 秒）。
+- 每段结果单独落 JSON，可断点续跑（已存在且非空就跳过）。
+- **时间戳偏移**：`from = seg_NNN × 25 + 段内 start`，否则全片时间戳全错。
+
+**生成 CLI 同构 envelope**：`items` 带上 `from/to/content`，`subtitle.transcript_source='asr'`，`subtitle.available=true`，再走 `subtitle_rss.py --input-json` 复用现成的排版、查重、推送链路。
+
 ### 输出 schema（两条路径通用）
 
 必须产出 `bili` CLI 同构的 JSON，才能复用 `--input-json` 链路：
@@ -81,7 +160,9 @@ curl -s -X POST http://127.0.0.1:10301/asr -F "file=@$AUDIO_DIR/seg_000.wav"
 }
 ```
 
-`items` 的 `from`/`to` 必须是**全片累计时间戳**，不是分段内相对值（分段时加偏移量）。
+- `items` 的 `from`/`to` 必须是**全片累计时间戳**，不是分段内相对值（分段时加偏移量）。
+- ASR 稿额外加 `subtitle.transcript_source: "asr"`，正文模板才会自动换成「以下为语音识别（ASR）生成的文字稿」。
+- **视频元数据从原始 `.cli.json` 抄**（`bili video <BV> --json` 那次的结果已在 output 目录）：ASR 路径拿不到 title/owner/duration，不要瞎填。
 
 ### 清理临时音频（必须）
 
